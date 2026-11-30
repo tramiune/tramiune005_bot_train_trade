@@ -30,9 +30,10 @@ const TradeHistory: React.FC<TradeHistoryProps> = ({ onTradeClick, focusedTrade,
         return () => clearInterval(interval);
     }, [symbol]);
 
-    const wins = trades.filter(t => t.pnl && t.pnl > 0).length;
-    const losses = trades.filter(t => t.pnl && t.pnl <= 0).length;
-    const winrate = trades.length > 0 ? ((wins / trades.length) * 100).toFixed(1) : '0.0';
+    const closedTrades = trades.filter(t => t.status === 'CLOSED');
+    const wins = closedTrades.filter(t => t.pnl !== null && t.pnl !== undefined && t.pnl > 0).length;
+    const losses = closedTrades.filter(t => t.pnl !== null && t.pnl !== undefined && t.pnl <= 0).length;
+    const winrate = closedTrades.length > 0 ? ((wins / closedTrades.length) * 100).toFixed(1) : '0.0';
 
     return (
         <div className="bg-gray-800 rounded-lg p-6 border border-gray-700 shadow-lg mt-6">
@@ -55,17 +56,25 @@ const TradeHistory: React.FC<TradeHistoryProps> = ({ onTradeClick, focusedTrade,
                             <th className="px-4 py-3">Symbol</th>
                             <th className="px-4 py-3">Side</th>
                             <th className="px-4 py-3">Entry</th>
+                            <th className="px-4 py-3">SL</th>
+                            <th className="px-4 py-3">TP</th>
                             <th className="px-4 py-3">Exit</th>
+                            <th className="px-4 py-3">PnL</th>
                             <th className="px-4 py-3">Status</th>
                         </tr>
                     </thead>
                     <tbody>
                         {trades.length === 0 ? (
                             <tr>
-                                <td colSpan={7} className="px-4 py-4 text-center">No trades yet</td>
+                                <td colSpan={10} className="px-4 py-4 text-center">No trades yet</td>
                             </tr>
                         ) : (
-                            trades.map((trade, idx) => (
+                            trades.map((trade, idx) => {
+                                const isXrp = trade.symbol === 'XRP/USDT';
+                                const tp2Val = isXrp && trade.entry_price
+                                    ? (trade.side === 'LONG' ? trade.entry_price * 1.34 : trade.entry_price * 0.66)
+                                    : null;
+                                return (
                                 <tr key={idx} onClick={() => onTradeClick && onTradeClick(trade)} className={`border-b border-gray-700 cursor-pointer ${focusedTrade?.id === trade.id ? "bg-yellow-900/50 outline outline-1 outline-yellow-500" : "hover:bg-gray-700"}`}>
                                     <td className="px-4 py-3 text-gray-500">{trades.length - idx}</td>
                                     <td className="px-4 py-3">{new Date(trade.entry_time).toLocaleString()}</td>
@@ -73,9 +82,22 @@ const TradeHistory: React.FC<TradeHistoryProps> = ({ onTradeClick, focusedTrade,
                                     <td className={`px-4 py-3 font-bold ${trade.side === 'LONG' ? 'text-green-400' : 'text-red-400'}`}>
                                         {trade.side}
                                     </td>
-                                    <td className="px-4 py-3">${trade.entry_price?.toFixed(5) || '0.00000'}</td>
-                                    <td className={`px-4 py-3 font-medium ${trade.pnl > 0 ? 'text-green-400' : trade.pnl < 0 ? 'text-red-400' : ''}`}>
-                                        {trade.exit_price ? `$${trade.exit_price.toFixed(5)}` : '-'}
+                                    <td className="px-4 py-3 font-mono">${trade.entry_price?.toFixed(4) || '0.0000'}</td>
+                                    <td className="px-4 py-3 font-mono text-rose-400">
+                                        {trade.stop_loss ? `$${trade.stop_loss.toFixed(4)}` : '-'}
+                                    </td>
+                                    <td className="px-4 py-3 font-mono text-emerald-400">
+                                        {trade.take_profit && trade.take_profit > 0
+                                            ? (tp2Val
+                                                ? `$${trade.take_profit.toFixed(4)} / $${tp2Val.toFixed(4)}`
+                                                : `$${trade.take_profit.toFixed(4)}`)
+                                            : 'Dynamic ST'}
+                                    </td>
+                                    <td className={`px-4 py-3 font-mono font-medium ${trade.pnl > 0 ? 'text-green-400' : trade.pnl < 0 ? 'text-red-400' : ''}`}>
+                                        {trade.exit_price ? `$${trade.exit_price.toFixed(4)}` : '-'}
+                                    </td>
+                                    <td className={`px-4 py-3 font-mono font-bold ${trade.pnl > 0 ? 'text-green-400' : trade.pnl < 0 ? 'text-red-400' : 'text-gray-400'}`}>
+                                        {trade.pnl !== null && trade.pnl !== undefined ? `${trade.pnl >= 0 ? '+' : ''}${trade.pnl.toFixed(4)}$` : '-'}
                                     </td>
                                     <td className="px-4 py-3">
                                         <span className={`px-2 py-1 rounded text-xs ${trade.status === 'OPEN' ? 'bg-blue-900 text-blue-300' : trade.pnl > 0 ? 'bg-green-900 text-green-300' : 'bg-red-900 text-red-300'}`}>
@@ -83,7 +105,8 @@ const TradeHistory: React.FC<TradeHistoryProps> = ({ onTradeClick, focusedTrade,
                                         </span>
                                     </td>
                                 </tr>
-                            ))
+                                );
+                            })
                         )}
                     </tbody>
                 </table>

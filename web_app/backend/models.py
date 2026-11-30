@@ -6,6 +6,7 @@ class Trade(Base):
     __tablename__ = "trades"
 
     id = Column(Integer, primary_key=True, index=True)
+    account_id = Column(Integer, default=1, index=True)  # 1 = Nick 1, 2 = Nick 2 (Chị)
     symbol = Column(String, index=True)
     strategy = Column(String)
     side = Column(String) # 'LONG' or 'SHORT'
@@ -41,6 +42,7 @@ class Settings(Base):
     id = Column(Integer, primary_key=True, index=True)
     risk_pct = Column(Float, default=30.0)
     leverage = Column(Integer, default=20)
+    account2_enabled = Column(Boolean, default=True)
 
 class VirtualWallet(Base):
     __tablename__ = "virtual_wallets"

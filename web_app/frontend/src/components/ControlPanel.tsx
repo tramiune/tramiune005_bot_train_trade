@@ -53,11 +53,17 @@ const ControlPanel: React.FC<ControlPanelProps> = ({ symbol }) => {
 
     const fetchBalance = async () => {
         try {
-            const res = await axios.get(`${apiBase}/balance`);
-            setBalance(res.data.balance);
+            const [res, walletsRes] = await Promise.all([
+                axios.get(`${apiBase}/balance`),
+                axios.get('/api/xrp/wallets').catch(() => null)
+            ]);
+            const walletCoin = walletsRes?.data?.wallets?.[coinLabel];
+            setBalance(walletCoin?.balance !== undefined ? walletCoin.balance : res.data.balance);
             setBalanceStatus(res.data.status || 'ok');
-            if (res.data.allocation_pct !== undefined) setAllocPct(res.data.allocation_pct);
-            if (res.data.total_balance !== undefined) setTotalWallet(res.data.total_balance);
+            if (walletCoin?.allocation_pct !== undefined) setAllocPct(walletCoin.allocation_pct);
+            else if (res.data.allocation_pct !== undefined) setAllocPct(res.data.allocation_pct);
+            if (walletsRes?.data?.total_balance !== undefined) setTotalWallet(walletsRes.data.total_balance);
+            else if (res.data.total_balance !== undefined) setTotalWallet(res.data.total_balance);
         } catch (error) {
             console.error('Failed to fetch balance', error);
             setBalance(null);

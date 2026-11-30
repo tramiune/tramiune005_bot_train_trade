@@ -10,6 +10,7 @@ export interface ZoneTrade {
     entry: number;
     sl: number;
     tp: number;
+    tp2?: number;
 }
 
 type CandleLike = { time: number };
@@ -122,10 +123,24 @@ export class TradeZonesPrimitive {
             ctx.setLineDash([]);
 
             // TP, Entry, SL text badges
+            const yTp2 = t.tp2 ? this._series.priceToCoordinate(t.tp2) : null;
+            if (yTp2 !== null) {
+                ctx.fillStyle = `rgba(${GREEN}, ${alpha * 0.65})`;
+                ctx.fillRect(x1, Math.min(yTp, yTp2) * vr, w, Math.abs(yTp2 - yTp) * vr);
+                ctx.strokeStyle = `rgba(${GREEN}, 0.85)`;
+                ctx.setLineDash([5 * hr, 3 * hr]);
+                ctx.beginPath(); ctx.moveTo(x1, yTp2 * vr); ctx.lineTo(x1 + w, yTp2 * vr); ctx.stroke();
+                ctx.setLineDash([]);
+            }
             if (active || w > 30 * hr) {
                 ctx.font = `bold ${Math.round(10 * vr)}px sans-serif`;
                 ctx.fillStyle = `rgba(${GREEN}, 0.95)`;
-                ctx.fillText(`TP: $${t.tp.toFixed(4)}`, x1 + 6 * hr, yTp * vr - 4 * vr);
+                if (t.tp2 && yTp2 !== null) {
+                    ctx.fillText(`TP1(50%): $${t.tp.toFixed(4)}`, x1 + 6 * hr, yTp * vr - 4 * vr);
+                    ctx.fillText(`TP2(50%): $${t.tp2.toFixed(4)}`, x1 + 6 * hr, yTp2 * vr - 4 * vr);
+                } else {
+                    ctx.fillText(`TP: $${t.tp.toFixed(4)}`, x1 + 6 * hr, yTp * vr - 4 * vr);
+                }
                 ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
                 ctx.fillText(`Entry: $${t.entry.toFixed(4)}`, x1 + 6 * hr, yEntry * vr - 4 * vr);
                 ctx.fillStyle = `rgba(${RED}, 0.95)`;

@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bot LINK 30m — Quant Command Center (Độc Lập)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lightweight-charts@4.2.1/dist/lightweight-charts.standalone.production.js"></script>
+  <style>
+    body { background: #0B0E14; color: #E5E7EB; font-family: Inter, ui-sans-serif, system-ui, sans-serif; }
+    .card { background: #131823; border: 1px solid #1F2937; border-radius: 12px; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  </style>
+</head>
+<body class="min-h-screen p-4 md:p-6">
+  <div class="max-w-7xl mx-auto space-y-5">
+    <!-- Header -->
+    <header class="flex flex-wrap items-center justify-between gap-4 border-b border-gray-800 pb-4">
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-lg bg-indigo-600 flex items-center justify-center font-bold text-white text-lg">L</div>
+        <div>
+          <h1 class="text-xl md:text-2xl font-bold text-white tracking-wide">Bot LINK 30m — Độc Lập</h1>
+          <p class="text-xs text-gray-400">LINK/USDT 30m • NW(8, 3.0) + RSI(30/70) + Vol ≤ 2.4x + Lọc Funding • SL 2% / TP 24% (TP_MARKET)</p>
+        </div>
+      </div>
+      <div class="flex items-center gap-3">
+        <span id="badge-mode" class="px-3 py-1.5 rounded-full text-xs font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40">PAPER (GIẢ LẬP)</span>
+        <span id="badge-run" class="px-3 py-1.5 rounded-full text-xs font-bold bg-gray-700 text-gray-300">STOPPED</span>
+        <button id="btn-toggle-run" onclick="toggleRun()" class="px-4 py-2 rounded-lg font-semibold text-sm bg-emerald-600 hover:bg-emerald-500 text-white transition">
+          ▶ Bật Bot
+        </button>
+      </div>
+    </header>
+
+    <!-- Live Indicators & Funding Strip -->
+    <section class="grid grid-cols-2 md:grid-cols-6 gap-3">
+      <div class="card p-3">
+        <div class="text-xs text-gray-400">Giá LINK Live</div>
+        <div id="ind-price" class="text-lg font-bold mono text-white mt-1">--</div>
+        <div class="text-[11px] text-gray-500">Nến đóng: <span id="ind-close" class="mono">--</span></div>
+      </div>
+      <div class="card p-3">
+        <div class="text-xs text-gray-400">Biên Nadaraya-Watson</div>
+        <div id="ind-nw" class="text-sm font-semibold mono text-indigo-300 mt-1">--</div>
+        <div class="text-[11px] text-gray-500">h=8.0, mult=3.0</div>
+      </div>
+      <div class="card p-3">
+        <div class="text-xs text-gray-400">RSI(14) 30m</div>
+        <div id="ind-rsi" class="text-lg font-bold mono text-white mt-1">--</div>
+        <div class="text-[11px] text-gray-500">Long &lt;30 | Short &gt;70</div>
+      </div>
+      <div class="card p-3">
+        <div class="text-xs text-gray-400">Volume / SMA20</div>
+        <div id="ind-vol" class="text-lg font-bold mono text-white mt-1">--</div>
+        <div class="text-[11px] text-gray-500">Yêu cầu ≤ 2.40x</div>
+      </div>
+      <div class="card p-3">
+        <div class="text-xs text-gray-400">Funding 8h gần nhất</div>
+        <div id="ind-fr" class="text-lg font-bold mono text-cyan-300 mt-1">--</div>
+        <div id="ind-fr-status" class="text-[11px] mt-0.5">--</div>
+      </div>
+      <div class="card p-3">
+        <div class="text-xs text-gray-400">Tổng PnL (Chế độ hiện tại)</div>
+        <div id="stat-pnl" class="text-lg font-bold mono text-emerald-400 mt-1">$0.00</div>
+        <div id="stat-sub" class="text-[11px] text-gray-500">0 lệnh • 0.0R</div>
+      </div>
+    </section>
+
+    <!-- Settings + Sizing Preview + Open Position -->
+    <section class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <!-- Independent Settings -->
+      <div class="card p-4 lg:col-span-2 space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 class="font-semibold text-white">Cấu Hình Riêng (Không ảnh hưởng SOL & XRP)</h2>
+          <span id="msg-save" class="text-xs text-emerald-400"></span>
+        </div>
+
+        <div class="grid grid-cols-2 md:grid-cols-3 gap-3 text-sm">
+          <div>
+            <label class="block text-xs text-gray-400 mb-1">Chế độ thực thi</label>
+            <select id="cfg-exec" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-white">
+              <option value="PAPER">📝 PAPER (Giả lập giá thật)</option>
+              <option value="LIVE">🚀 LIVE (Đánh thật Binance)</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs text-gray-400 mb-1">Cách tính vốn (LIVE)</label>
+            <select id="cfg-capmode" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-white">
+              <option value="FIXED_USD">Vốn cố định riêng ($)</option>
+              <option value="ALLOC_PCT">% Tổng ví Binance</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs text-gray-400 mb-1">Vốn cố định riêng ($)</label>
+            <input id="cfg-fixed" type="number" step="50" min="10" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-white mono" />
+          </div>
+          <div>
+            <label class="block text-xs text-gray-400 mb-1">% Phân bổ ví Binance</label>
+            <input id="cfg-alloc" type="number" step="1" min="1" max="100" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-white mono" />
+          </div>
+          <div>
+            <label class="block text-xs text-gray-400 mb-1">Risk / lệnh (% vốn LINK)</label>
+            <input id="cfg-risk" type="number" step="0.1" min="0.5" max="30" class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-white mono" />
+          </div>
+          <div class="flex flex-col justify-end">
+            <label class="flex items-center gap-2 bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 cursor-pointer">
+              <input id="cfg-ff" type="checkbox" class="w-4 h-4 accent-indigo-500" />
+              <span class="text-xs font-medium text-cyan-300">Bật Lọc Funding</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Live Sizing Preview -->
+        <div class="bg-gray-900/80 border border-gray-800 rounded-lg p-3 grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+          <div>
+            <div class="text-gray-400">Vốn hiệu dụng LINK</div>
+            <div id="prev-cap" class="font-bold mono text-white text-sm mt-0.5">--</div>
+          </div>
+          <div>
+            <div class="text-gray-400">Rủi ro 1 lệnh (SL 2%)</div>
+            <div id="prev-risk" class="font-bold mono text-amber-300 text-sm mt-0.5">--</div>
+          </div>
+          <div>
+            <div class="text-gray-400">Size 1 lệnh (Notional)</div>
+            <div id="prev-notional" class="font-bold mono text-indigo-300 text-sm mt-0.5">--</div>
+          </div>
+          <div>
+            <div class="text-gray-400">Đòn bẩy thực (ví LINK)</div>
+            <div id="prev-lev" class="font-bold mono text-emerald-300 text-sm mt-0.5">--</div>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <button onclick="saveSettings()" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold">💾 Lưu Cài Đặt</button>
+          <button onclick="testPaper('LONG')" class="px-3 py-2 rounded-lg bg-emerald-900/60 hover:bg-emerald-800/70 border border-emerald-700 text-emerald-200 text-xs font-semibold">🧪 Test Paper LONG</button>
+          <button onclick="testPaper('SHORT')" class="px-3 py-2 rounded-lg bg-rose-900/60 hover:bg-rose-800/70 border border-rose-700 text-rose-200 text-xs font-semibold">🧪 Test Paper SHORT</button>
+          <button onclick="resetPaper()" class="px-3 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-300 text-xs font-semibold">↺ Reset Ví Paper</button>
+        </div>
+      </div>
+
+      <!-- Active Position Card -->
+      <div class="card p-4 flex flex-col justify-between space-y-3">
+        <div>
+          <div class="flex items-center justify-between mb-2">
+            <h2 class="font-semibold text-white">Vị Thế Đang Mở (LINK)</h2>
+            <span id="pos-badge" class="text-xs px-2 py-0.5 rounded bg-gray-800 text-gray-400">TRỐNG</span>
+          </div>
+          <div id="pos-body" class="text-sm text-gray-400 space-y-1.5">
+            Chưa có vị thế nào đang mở. Bot chỉ giữ tối đa 1 lệnh tại 1 thời điểm.
+          </div>
+        </div>
+        <button id="btn-close-pos" onclick="closePos()" class="hidden w-full py-2 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-sm font-semibold">
+          ✕ Đóng Vị Thế LINK Hiện Tại
+        </button>
+      </div>
+    </section>
+
+    <!-- TradingView Chart -->
+    <section class="card p-4">
+      <div class="flex items-center justify-between mb-2">
+        <h2 class="font-semibold text-white">Biểu Đồ LINK/USDT 30m (Giờ VN UTC+7) + Nadaraya-Watson (h=8, mult=3.0)</h2>
+        <div class="flex items-center gap-4 text-xs">
+          <span class="text-rose-400">━ NW Upper</span>
+          <span class="text-amber-300">━ NW Mid</span>
+          <span class="text-emerald-400">━ NW Lower</span>
+        </div>
+      </div>
+      <div id="chart" class="w-full h-[420px]"></div>
+    </section>
+
+    <!-- Trade History & System Logs -->
+    <section class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div class="card p-4">
+        <h2 class="font-semibold text-white mb-3">Lịch Sử Lệnh Bot LINK</h2>
+        <div class="overflow-x-auto max-h-72">
+          <table class="w-full text-xs text-left">
+            <thead class="text-gray-400 border-b border-gray-800">
+              <tr>
+                <th class="py-2 pr-2">#</th>
+                <th class="py-2 pr-2">Mode</th>
+                <th class="py-2 pr-2">Chiều</th>
+                <th class="py-2 pr-2">Entry → Exit</th>
+                <th class="py-2 pr-2">PnL ($)</th>
+                <th class="py-2">Lý do</th>
+              </tr>
+            </thead>
+            <tbody id="trades-body" class="divide-y divide-gray-800/60 mono"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card p-4">
+        <h2 class="font-semibold text-white mb-3">Nhật Ký Hệ Thống (Logs)</h2>
+        <div id="logs-body" class="space-y-1.5 text-xs mono max-h-72 overflow-y-auto text-gray-300"></div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    let chart, candleSeries, upperSeries, midSeries, lowerSeries;
+    let priceLines = [];
+    let isRunning = false;
+    let settingsLoaded = false;
+
+    function initChart() {
+      const container = document.getElementById('chart');
+      chart = LightweightCharts.createChart(container, {
+        layout: { background: { color: '#0F141E' }, textColor: '#9CA3AF' },
+        grid: { vertLines: { color: '#1F2937' }, horzLines: { color: '#1F2937' } },
+        timeScale: { timeVisible: true, secondsVisible: false },
+        rightPriceScale: { borderColor: '#374151' },
+      });
+      candleSeries = chart.addCandlestickSeries({
+        upColor: '#10B981', downColor: '#EF4444', borderVisible: false,
+        wickUpColor: '#10B981', wickDownColor: '#EF4444',
+      });
+      upperSeries = chart.addLineSeries({ color: '#FB7185', lineWidth: 1.5 });
+      midSeries = chart.addLineSeries({ color: '#FCD34D', lineWidth: 1, lineStyle: 2 });
+      lowerSeries = chart.addLineSeries({ color: '#34D399', lineWidth: 1.5 });
+      new ResizeObserver(() => chart.applyOptions({ width: container.clientWidth })).observe(container);
+    }
+
+    async function loadChart() {
+      try {
+        const res = await fetch('/api/klines?limit=300');
+        const data = await res.json();
+        const VN_OFF = 7 * 3600;
+        const shiftVn = (arr) => (arr || []).map(x => ({ ...x, time: x.time + VN_OFF }));
+        if (data.candles && data.candles.length) {
+          candleSeries.setData(shiftVn(data.candles));
+          upperSeries.setData(shiftVn(data.nw_upper));
+          midSeries.setData(shiftVn(data.nw_mid));
+          lowerSeries.setData(shiftVn(data.nw_lower));
+        }
+      } catch (e) { console.error(e); }
+    }
+
+    function updatePositionLines(pos) {
+      priceLines.forEach(l => candleSeries.removePriceLine(l));
+      priceLines = [];
+      if (!pos) return;
+      priceLines.push(candleSeries.createPriceLine({ price: pos.entry_price, color: '#60A5FA', lineWidth: 1, title: `ENTRY ${pos.side}` }));
+      priceLines.push(candleSeries.createPriceLine({ price: pos.stop_loss, color: '#EF4444', lineWidth: 1, lineStyle: 2, title: 'SL -2%' }));
+      priceLines.push(candleSeries.createPriceLine({ price: pos.take_profit, color: '#10B981', lineWidth: 1, lineStyle: 2, title: 'TP +24%' }));
+    }
+
+    async function loadStatus() {
+      try {
+        const res = await fetch('/api/status');
+        const d = await res.json();
+        isRunning = d.running;
+
+        const bMode = document.getElementById('badge-mode');
+        if (d.settings.execution_mode === 'LIVE') {
+          bMode.textContent = '🚀 LIVE (BINANCE THẬT)';
+          bMode.className = 'px-3 py-1.5 rounded-full text-xs font-bold bg-rose-500/20 text-rose-300 border border-rose-500/50';
+        } else {
+          bMode.textContent = '📝 PAPER (GIẢ LẬP)';
+          bMode.className = 'px-3 py-1.5 rounded-full text-xs font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40';
+        }
+
+        const bRun = document.getElementById('badge-run');
+        const btnRun = document.getElementById('btn-toggle-run');
+        if (isRunning) {
+          bRun.textContent = 'RUNNING';
+          bRun.className = 'px-3 py-1.5 rounded-full text-xs font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/40';
+          btnRun.textContent = '⏸ Tạm Dừng';
+          btnRun.className = 'px-4 py-2 rounded-lg font-semibold text-sm bg-rose-600 hover:bg-rose-500 text-white transition';
+        } else {
+          bRun.textContent = 'STOPPED';
+          bRun.className = 'px-3 py-1.5 rounded-full text-xs font-bold bg-gray-700 text-gray-300';
+          btnRun.textContent = '▶ Bật Bot';
+          btnRun.className = 'px-4 py-2 rounded-lg font-semibold text-sm bg-emerald-600 hover:bg-emerald-500 text-white transition';
+        }
+
+        const ind = d.indicators || {};
+        document.getElementById('ind-price').textContent = d.mark_price ? `$${d.mark_price.toFixed(4)}` : '--';
+        document.getElementById('ind-close').textContent = ind.close ? `$${ind.close}` : '--';
+        document.getElementById('ind-nw').textContent = (ind.nw_lower && ind.nw_upper) ? `${ind.nw_lower} .. ${ind.nw_upper}` : '--';
+        document.getElementById('ind-rsi').textContent = ind.rsi !== undefined && ind.rsi !== null ? ind.rsi.toFixed(2) : '--';
+        document.getElementById('ind-vol').textContent = ind.vol_ratio !== undefined && ind.vol_ratio !== null ? `${ind.vol_ratio.toFixed(2)}x` : '--';
+        document.getElementById('ind-fr').textContent = ind.funding_rate_pct !== undefined && ind.funding_rate_pct !== null ? `${ind.funding_rate_pct >= 0 ? '+' : ''}${ind.funding_rate_pct.toFixed(4)}%` : '--';
+
+        const frEl = document.getElementById('ind-fr-status');
+        if (!d.settings.use_funding_filter) {
+          frEl.innerHTML = '<span class="text-gray-400">Lọc Funding đang TẮT</span>';
+        } else {
+          const lOk = ind.funding_long_ok ? '<span class="text-emerald-400">L:✓</span>' : '<span class="text-rose-400">L:✕</span>';
+          const sOk = ind.funding_short_ok ? '<span class="text-emerald-400">S:✓</span>' : '<span class="text-rose-400">S:✕</span>';
+          frEl.innerHTML = `${lOk} &nbsp;|&nbsp; ${sOk}`;
+        }
+
+        const pnl = d.stats.total_pnl_usd || 0;
+        const statPnl = document.getElementById('stat-pnl');
+        statPnl.textContent = `${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}`;
+        statPnl.className = `text-lg font-bold mono mt-1 ${pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`;
+        document.getElementById('stat-sub').textContent = `${d.stats.closed_count} lệnh • WR ${d.stats.win_rate_pct}% • ${d.stats.total_r >= 0 ? '+' : ''}${d.stats.total_r}R`;
+
+        if (!settingsLoaded) {
+          document.getElementById('cfg-exec').value = d.settings.execution_mode;
+          document.getElementById('cfg-capmode').value = d.settings.capital_mode;
+          document.getElementById('cfg-fixed').value = d.settings.fixed_capital_usd;
+          document.getElementById('cfg-alloc').value = d.settings.allocation_pct;
+          document.getElementById('cfg-risk').value = d.settings.risk_pct;
+          document.getElementById('cfg-ff').checked = d.settings.use_funding_filter;
+          settingsLoaded = true;
+        }
+
+        const pv = d.sizing_preview;
+        const vndRisk = Math.round(pv.risk_per_trade_usd * 25500 / 100000) / 10;
+        document.getElementById('prev-cap').textContent = `$${pv.effective_capital_usd.toLocaleString()}`;
+        document.getElementById('prev-risk').textContent = `$${pv.risk_per_trade_usd.toLocaleString()} (~${vndRisk}tr)`;
+        document.getElementById('prev-notional').textContent = `$${pv.notional_per_trade_usd.toLocaleString()}`;
+        document.getElementById('prev-lev').textContent = `${pv.effective_leverage}x`;
+
+        const pos = d.open_trade;
+        const posBadge = document.getElementById('pos-badge');
+        const posBody = document.getElementById('pos-body');
+        const btnClose = document.getElementById('btn-close-pos');
+        updatePositionLines(pos);
+        if (pos) {
+          posBadge.textContent = `${pos.mode} • ${pos.side}`;
+          posBadge.className = `text-xs px-2 py-0.5 rounded font-bold ${pos.side === 'LONG' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}`;
+          const upColor = pos.upnl_usd >= 0 ? 'text-emerald-400' : 'text-rose-400';
+          posBody.innerHTML = `
+            <div class="flex justify-between"><span>Entry / Mark:</span><span class="mono text-white">${pos.entry_price} / ${pos.mark_price}</span></div>
+            <div class="flex justify-between"><span>SL (-2%) / TP (+24%):</span><span class="mono"><span class="text-rose-400">${pos.stop_loss}</span> / <span class="text-emerald-400">${pos.take_profit}</span></span></div>
+            <div class="flex justify-between"><span>Size / Notional:</span><span class="mono text-white">${pos.size} LINK ($${pos.notional_usd})</span></div>
+            <div class="flex justify-between"><span>uPnL hiện tại:</span><span class="mono font-bold ${upColor}">${pos.upnl_usd >= 0 ? '+' : ''}$${pos.upnl_usd} (${pos.upnl_r >= 0 ? '+' : ''}${pos.upnl_r}R)</span></div>
+          `;
+          btnClose.classList.remove('hidden');
+        } else {
+          posBadge.textContent = 'TRỐNG';
+          posBadge.className = 'text-xs px-2 py-0.5 rounded bg-gray-800 text-gray-400';
+          posBody.textContent = 'Chưa có vị thế nào đang mở. Bot chỉ giữ tối đa 1 lệnh tại 1 thời điểm.';
+          btnClose.classList.add('hidden');
+        }
+      } catch (e) { console.error(e); }
+    }
+
+    async function loadTradesAndLogs() {
+      try {
+        const [trRes, lgRes] = await Promise.all([fetch('/api/trades'), fetch('/api/logs?limit=40')]);
+        const trades = await trRes.json();
+        const logs = await lgRes.json();
+
+        const tb = document.getElementById('trades-body');
+        tb.innerHTML = trades.length ? trades.map(t => {
+          const pnlTxt = t.pnl_usd !== null ? `${t.pnl_usd >= 0 ? '+' : ''}$${t.pnl_usd.toFixed(2)} (${t.pnl_r}R)` : 'OPEN';
+          const pnlClr = t.pnl_usd === null ? 'text-indigo-300' : (t.pnl_usd >= 0 ? 'text-emerald-400' : 'text-rose-400');
+          return `<tr>
+            <td class="py-1.5 pr-2 text-gray-500">#${t.id}</td>
+            <td class="py-1.5 pr-2">${t.mode}</td>
+            <td class="py-1.5 pr-2 font-bold ${t.side==='LONG'?'text-emerald-400':'text-rose-400'}">${t.side}</td>
+            <td class="py-1.5 pr-2">${t.entry_price} → ${t.exit_price ?? '...'}</td>
+            <td class="py-1.5 pr-2 font-semibold ${pnlClr}">${pnlTxt}</td>
+            <td class="py-1.5 text-gray-400">${t.exit_reason ?? t.status}</td>
+          </tr>`;
+        }).join('') : '<tr><td colspan="6" class="py-4 text-center text-gray-500">Chưa có lệnh nào.</td></tr>';
+
+        const lb = document.getElementById('logs-body');
+        const fmtVn = (iso) => {
+          if (!iso) return '';
+          const safe = (iso.endsWith('Z') || iso.includes('+')) ? iso : iso + 'Z';
+          return new Date(safe).toLocaleString('vi-VN', {
+            timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit', second: '2-digit', day: '2-digit', month: '2-digit'
+          });
+        };
+        lb.innerHTML = logs.map(l => {
+          const c = l.level === 'ERROR' ? 'text-rose-400' : (l.level === 'WARNING' ? 'text-amber-300' : 'text-gray-300');
+          const ts = fmtVn(l.timestamp);
+          return `<div class="${c}"><span class="text-gray-500">[${ts}]</span> ${l.message}</div>`;
+        }).join('');
+      } catch (e) { console.error(e); }
+    }
+
+    async function toggleRun() {
+      const ep = isRunning ? '/api/stop' : '/api/start';
+      const res = await fetch(ep, { method: 'POST' });
+      const d = await res.json();
+      if (d.status === 'error') alert(d.message);
+      await loadStatus();
+      await loadTradesAndLogs();
+    }
+
+    async function saveSettings() {
+      const payload = {
+        execution_mode: document.getElementById('cfg-exec').value,
+        capital_mode: document.getElementById('cfg-capmode').value,
+        fixed_capital_usd: parseFloat(document.getElementById('cfg-fixed').value),
+        allocation_pct: parseFloat(document.getElementById('cfg-alloc').value),
+        risk_pct: parseFloat(document.getElementById('cfg-risk').value),
+        use_funding_filter: document.getElementById('cfg-ff').checked,
+      };
+      const res = await fetch('/api/settings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      });
+      const d = await res.json();
+      if (d.status === 'error') {
+        alert(d.message);
+        settingsLoaded = false;
+      } else {
+        document.getElementById('msg-save').textContent = '✓ Đã lưu!';
+        setTimeout(() => document.getElementById('msg-save').textContent = '', 2500);
+      }
+      await loadStatus();
+      await loadTradesAndLogs();
+    }
+
+    async function testPaper(side) {
+      const res = await fetch('/api/test_order', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ side }),
+      });
+      const d = await res.json();
+      if (d.status === 'error') alert(d.message);
+      await loadStatus();
+      await loadTradesAndLogs();
+    }
+
+    async function closePos() {
+      if (!confirm('Xác nhận đóng vị thế LINK/USDT hiện tại?')) return;
+      await fetch('/api/close_position', { method: 'POST' });
+      await loadStatus();
+      await loadTradesAndLogs();
+    }
+
+    async function resetPaper() {
+      const v = prompt('Nhập vốn ví Paper mới (USD):', '1300');
+      if (!v) return;
+      await fetch('/api/paper_reset', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ initial_usd: parseFloat(v) }),
+      });
+      await loadStatus();
+      await loadTradesAndLogs();
+    }
+
+    initChart();
+    loadChart();
+    loadStatus();
+    loadTradesAndLogs();
+    setInterval(loadStatus, 5000);
+    setInterval(loadTradesAndLogs, 8000);
+    setInterval(loadChart, 30000);
+  </script>
+</body>
+</html>

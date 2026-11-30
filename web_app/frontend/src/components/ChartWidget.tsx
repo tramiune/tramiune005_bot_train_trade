@@ -172,6 +172,7 @@ const ChartWidget: React.FC<ChartWidgetProps> = ({ symbol, focusedTrade }) => {
                             entry: t.entry_price,
                             sl: t.stop_loss || (t.side === 'LONG' ? t.entry_price * 0.99 : t.entry_price * 1.01),
                             tp: t.take_profit || (t.side === 'LONG' ? t.entry_price * 1.15 : t.entry_price * 0.85),
+                            tp2: t.symbol === 'XRP/USDT' && t.entry_price ? (t.side === 'LONG' ? t.entry_price * 1.34 : t.entry_price * 0.66) : undefined,
                             exit_time: exitStr ? new Date(exitStr).getTime() / 1000 : undefined,
                             pnl: t.pnl,
                             balance_after: t.balance_after
@@ -354,8 +355,9 @@ const ChartWidget: React.FC<ChartWidgetProps> = ({ symbol, focusedTrade }) => {
                 const res = original();
                 if (res !== null && activeTradeRef.current) {
                     if (res.priceRange) {
-                        res.priceRange.minValue = Math.min(res.priceRange.minValue, activeTradeRef.current.sl, activeTradeRef.current.tp);
-                        res.priceRange.maxValue = Math.max(res.priceRange.maxValue, activeTradeRef.current.sl, activeTradeRef.current.tp);
+                        const tpMax = activeTradeRef.current.tp2 ?? activeTradeRef.current.tp;
+                        res.priceRange.minValue = Math.min(res.priceRange.minValue, activeTradeRef.current.sl, activeTradeRef.current.tp, tpMax);
+                        res.priceRange.maxValue = Math.max(res.priceRange.maxValue, activeTradeRef.current.sl, activeTradeRef.current.tp, tpMax);
                     }
                 }
                 return res;
@@ -457,7 +459,10 @@ const ChartWidget: React.FC<ChartWidgetProps> = ({ symbol, focusedTrade }) => {
                 side: focusedTrade.side,
                 entry: focusedTrade.entry_price,
                 sl: focusedTrade.stop_loss,
-                tp: focusedTrade.take_profit
+                tp: focusedTrade.take_profit,
+                tp2: focusedTrade.symbol === 'XRP/USDT' && focusedTrade.entry_price
+                    ? (focusedTrade.side === 'LONG' ? focusedTrade.entry_price * 1.34 : focusedTrade.entry_price * 0.66)
+                    : undefined
             };
             handleTradeClick(mappedTrade);
         }

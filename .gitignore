@@ -20,9 +20,14 @@ node_modules/
 dist/
 .vite/
 
-# Runtime data
+# Runtime data & SQLite databases
 data/
 trading_bot/data/
 trading_bot/data/**
 web_app/**/.DS_Store
+*.db
+*.db-*
+*.sqlite
+*.bak*
+
 

@@ -26,19 +26,39 @@ interface Props {
 
 const VirtualWalletBar: React.FC<Props> = ({ activeSymbol, onSelectSymbol }) => {
     const [data, setData] = useState<WalletsData | null>(null);
+    const [linkInfo, setLinkInfo] = useState<{ running: boolean; mode: string; risk: number; cap: number; pnl: number } | null>(null);
     const [isEditing, setIsEditing] = useState(false);
     const [xrpPct, setXrpPct] = useState(50);
     const [isSaving, setIsSaving] = useState(false);
 
     const fetchWallets = async () => {
         try {
-            // XRP backend is on port 8000 (/api/xrp)
-            const res = await axios.get('/api/xrp/wallets');
-            if (res.data.status === 'ok') {
-                setData(res.data);
-                if (res.data.wallets?.XRP?.allocation_pct !== undefined) {
-                    setXrpPct(res.data.wallets.XRP.allocation_pct);
+            const [resXrp, resSol, resLink] = await Promise.all([
+                axios.get('/api/xrp/wallets'),
+                axios.get('/api/sol/wallets').catch(() => null),
+                axios.get('/api/link/status').catch(() => null)
+            ]);
+            if (resXrp.data?.status === 'ok') {
+                const merged: WalletsData = {
+                    ...resXrp.data,
+                    wallets: {
+                        ...resXrp.data.wallets,
+                        ...(resSol?.data?.wallets?.SOL ? { SOL: resSol.data.wallets.SOL } : {})
+                    }
+                };
+                setData(merged);
+                if (merged.wallets?.XRP?.allocation_pct !== undefined) {
+                    setXrpPct(merged.wallets.XRP.allocation_pct);
                 }
+            }
+            if (resLink?.data?.settings) {
+                setLinkInfo({
+                    running: Boolean(resLink.data.running),
+                    mode: resLink.data.settings.execution_mode || 'LIVE',
+                    risk: Number(resLink.data.settings.risk_pct ?? 2.5),
+                    cap: Number(resLink.data.sizing_preview?.effective_capital_usd ?? 0),
+                    pnl: Number(resLink.data.stats?.total_pnl_usd ?? 0),
+                });
             }
         } catch (e) {
             console.error('Failed to fetch virtual wallets', e);
@@ -103,8 +123,8 @@ const VirtualWalletBar: React.FC<Props> = ({ activeSymbol, onSelectSymbol }) => 
 
                 <div className="h-10 w-px bg-white/10 hidden lg:block"></div>
 
-                {/* 2. Hai ngăn ví ảo: XRP vs SOL */}
-                <div className="grid grid-cols-2 gap-3 w-full lg:w-auto flex-1 max-w-2xl">
+                {/* 2. Ba ngăn ví ảo: XRP, SOL và LINK */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 w-full lg:w-auto flex-1 max-w-3xl">
                     
                     {/* Ngăn Ví XRP */}
                     <div 
@@ -154,6 +174,32 @@ const VirtualWalletBar: React.FC<Props> = ({ activeSymbol, onSelectSymbol }) => 
                             </span>
                             <span className={`text-[10px] font-mono font-semibold ${solPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
                                 PnL: {solPnl >= 0 ? `+${solPnl.toFixed(2)}` : solPnl.toFixed(2)}$
+                            </span>
+                        </div>
+                    </div>
+
+                    {/* Ngăn Bot LINK (Độc lập 30m Funding) */}
+                    <div
+                        onClick={() => onSelectSymbol('LINKUSDT')}
+                        className={`cursor-pointer p-3 rounded-xl border transition-all duration-200 relative overflow-hidden ${
+                            activeSymbol === 'LINKUSDT'
+                                ? 'bg-indigo-600/20 border-indigo-400/60 shadow-[0_0_20px_rgba(99,102,241,0.2)] ring-1 ring-indigo-400/50'
+                                : 'bg-white/[0.02] border-white/10 hover:border-white/20'
+                        }`}
+                    >
+                        <div className="flex items-center justify-between mb-1">
+                            <span className="text-[11px] font-bold text-indigo-300 flex items-center">
+                                <span className={`w-2 h-2 rounded-full mr-1.5 ${linkInfo?.running ? 'bg-emerald-400 animate-pulse' : 'bg-gray-500'}`}></span>
+                                Bot LINK ({linkInfo ? `${linkInfo.risk}%` : '2.5%'})
+                            </span>
+                            <span className="text-[10px] text-cyan-300 font-mono">30m Fund</span>
+                        </div>
+                        <div className="flex items-baseline justify-between">
+                            <span className="text-base font-black font-mono text-white">
+                                ${(linkInfo?.cap ?? totalBal).toFixed(2)}
+                            </span>
+                            <span className={`text-[10px] font-mono font-semibold ${(linkInfo?.pnl ?? 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                PnL: {(linkInfo?.pnl ?? 0) >= 0 ? `+${(linkInfo?.pnl ?? 0).toFixed(2)}` : (linkInfo?.pnl ?? 0).toFixed(2)}$
                             </span>
                         </div>
                     </div>

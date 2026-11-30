@@ -1,0 +1,18 @@
+{
+  "cross-chat-sync": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 scripts/sync_chats.py --mode pre-invocation",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 scripts/sync_chats.py --mode on-stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

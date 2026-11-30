@@ -270,6 +270,7 @@ export interface StrategyTrade {
     entry: number;
     sl: number;
     tp: number;
+    tp2?: number;
     exit_time?: number;
     exit_price?: number;
     pnl?: number;
@@ -287,12 +288,16 @@ export function detectStrategyTrades(candles: any[], symbol: string): StrategyTr
         if (nw.lower.length === 0) return [];
         
         const lowerMap = new Map<number, number>();
+        const upperMap = new Map<number, number>();
         for (const item of nw.lower) lowerMap.set(item.time, item.value);
+        for (const item of nw.upper) upperMap.set(item.time, item.value);
         
         const rsi = calculatePineRSI(closes, 14);
         
         const volSMA = new Float64Array(n);
+        const atrPct14 = new Float64Array(n);
         let volSum = 0;
+        let rngSum = 0;
         for (let i = 0; i < n; i++) {
             volSum += candles[i].volume;
             if (i >= 20) {
@@ -300,6 +305,15 @@ export function detectStrategyTrades(candles: any[], symbol: string): StrategyTr
                 volSMA[i] = volSum / 20;
             } else {
                 volSMA[i] = volSum / (i + 1);
+            }
+            const rngPct = candles[i].close > 0 ? ((candles[i].high - candles[i].low) / candles[i].close) * 100 : 0;
+            rngSum += rngPct;
+            if (i >= 14) {
+                const oldRng = candles[i - 14].close > 0 ? ((candles[i - 14].high - candles[i - 14].low) / candles[i - 14].close) * 100 : 0;
+                rngSum -= oldRng;
+                atrPct14[i] = rngSum / 14;
+            } else {
+                atrPct14[i] = rngSum / (i + 1);
             }
         }
         
@@ -311,45 +325,92 @@ export function detectStrategyTrades(candles: any[], symbol: string): StrategyTr
             const curTime = candles[i].time;
             const prevLower = lowerMap.get(prevTime);
             const curLower = lowerMap.get(curTime);
+            const prevUpper = upperMap.get(prevTime);
+            const curUpper = upperMap.get(curTime);
             
-            if (curLower === undefined || prevLower === undefined) continue;
+            if (curLower === undefined || prevLower === undefined || curUpper === undefined || prevUpper === undefined) continue;
             
             const crossDn = candles[i].close < curLower && candles[i - 1].close >= prevLower;
-            const rsiOk = rsi[i] < 20;
+            const crossUp = candles[i].close > curUpper && candles[i - 1].close <= prevUpper;
             const volOk = candles[i].volume <= volSMA[i] * 2.4;
+            const atrOk = atrPct14[i] <= 1.00;
             
-            if (crossDn && rsiOk && volOk) {
+            let side: 'LONG' | 'SHORT' | null = null;
+            if (crossDn && rsi[i] < 20 && volOk && atrOk) side = 'LONG';
+            else if (crossUp && rsi[i] > 80 && volOk && atrOk) side = 'SHORT';
+            
+            if (side) {
                 const entry = candles[i].close;
-                const sl = entry * (1 - 0.0055);
-                const tp = entry * (1 + 0.179);
+                const initSl = side === 'LONG' ? entry * (1 - 0.0055) : entry * (1 + 0.0055);
+                const beTrig = side === 'LONG' ? entry * (1 + 0.060) : entry * (1 - 0.060);
+                const beSl = side === 'LONG' ? entry * (1 + 0.0020) : entry * (1 - 0.0020);
+                const tp1 = side === 'LONG' ? entry * (1 + 0.179) : entry * (1 - 0.179);
+                const lockSl = side === 'LONG' ? entry * (1 + 0.150) : entry * (1 - 0.150);
+                const tp2 = side === 'LONG' ? entry * (1 + 0.340) : entry * (1 - 0.340);
                 
+                let curSl = initSl;
+                let stage = 0; // 0: initial, 1: BE (+0.20%), 2: TP1 hit & locked (+15.0%)
                 let exitTime: number | undefined = undefined;
                 let exitPrice: number | undefined = undefined;
                 let pnl = 0;
                 
                 for (let j = i + 1; j < n; j++) {
-                    if (candles[j].low <= sl) {
-                        exitTime = candles[j].time;
-                        exitPrice = sl;
-                        pnl = -1;
-                        lastExitIdx = j;
-                        break;
-                    }
-                    if (candles[j].high >= tp) {
-                        exitTime = candles[j].time;
-                        exitPrice = tp;
-                        pnl = 1;
-                        lastExitIdx = j;
-                        break;
+                    const hi = candles[j].high;
+                    const lo = candles[j].low;
+                    if (side === 'LONG') {
+                        if (lo <= curSl) {
+                            exitTime = candles[j].time;
+                            exitPrice = curSl;
+                            pnl = stage === 2 ? 1 : (stage === 1 ? 0.2 : -1);
+                            lastExitIdx = j;
+                            break;
+                        }
+                        if (stage < 2 && hi >= tp1) {
+                            stage = 2;
+                            curSl = lockSl;
+                        } else if (stage === 0 && hi >= beTrig) {
+                            stage = 1;
+                            curSl = beSl;
+                        }
+                        if (stage === 2 && hi >= tp2) {
+                            exitTime = candles[j].time;
+                            exitPrice = tp2;
+                            pnl = 2;
+                            lastExitIdx = j;
+                            break;
+                        }
+                    } else {
+                        if (hi >= curSl) {
+                            exitTime = candles[j].time;
+                            exitPrice = curSl;
+                            pnl = stage === 2 ? 1 : (stage === 1 ? 0.2 : -1);
+                            lastExitIdx = j;
+                            break;
+                        }
+                        if (stage < 2 && lo <= tp1) {
+                            stage = 2;
+                            curSl = lockSl;
+                        } else if (stage === 0 && lo <= beTrig) {
+                            stage = 1;
+                            curSl = beSl;
+                        }
+                        if (stage === 2 && lo <= tp2) {
+                            exitTime = candles[j].time;
+                            exitPrice = tp2;
+                            pnl = 2;
+                            lastExitIdx = j;
+                            break;
+                        }
                     }
                 }
                 
                 trades.push({
                     time: curTime,
-                    side: 'LONG',
+                    side,
                     entry,
-                    sl,
-                    tp,
+                    sl: initSl,
+                    tp: tp1,
+                    tp2,
                     exit_time: exitTime,
                     exit_price: exitPrice,
                     pnl

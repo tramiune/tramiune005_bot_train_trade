@@ -1,4 +1,6 @@
 import asyncio
+import os
+import time as _time_mod
 import pandas as pd
 from datetime import datetime, timezone
 from engine.exchange import BinanceFutures
@@ -8,24 +10,63 @@ from engine.strategies.doge_rr25 import check_doge_signal
 from engine.strategies.xrp_pure_robust import check_xrp_signal
 from engine.strategies.doge_3m_degen import check_doge_degen_signal, get_all_doge_degen_signals
 from engine.indicators import calculate_atr
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 from database import SessionLocal
 from models import Trade, BotConfig, SystemLog, Settings, VirtualWallet
 from engine.telegram import send_telegram_message
 
+MIN_SAFE_RISK_PCT = 0.5
+MAX_SAFE_RISK_PCT = 25.0
+# Lệnh chờ LIMIT (cả XRP & SOL) KHÔNG hủy theo thời gian — chỉ tự hủy khi giá đã chạm vùng SL hoặc TP mà lệnh vẫn chưa khớp
+MIN_NOTIONAL_USD = 5.5   # Binance XRPUSDT & SOLUSDT MIN_NOTIONAL = $5 (+buffer)
+
+
+def ensure_webapp_schema_migrations(db_engine):
+    """Idempotent SQLite schema migration preserving all existing rows (including open SOL trade)."""
+    with db_engine.begin() as conn:
+        t_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(trades)")).fetchall()}
+        if t_cols and "account_id" not in t_cols:
+            conn.execute(text("ALTER TABLE trades ADD COLUMN account_id INTEGER DEFAULT 1"))
+        s_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(settings)")).fetchall()}
+        if s_cols and "account2_enabled" not in s_cols:
+            conn.execute(text("ALTER TABLE settings ADD COLUMN account2_enabled BOOLEAN DEFAULT 1"))
+
 
 class TradingEngine:
-    def __init__(self):
-        self.exchange = BinanceFutures()
+    def __init__(self, account_id: int = 1, account_label: str = "NICK 1", api_key: str = None, secret_key: str = None):
+        self.account_id = account_id
+        self.account_label = account_label
+        self.exchange = BinanceFutures(api_key=api_key, secret_key=secret_key)
         self.is_running = False
         self.last_trade_time = {}
-        
+        self.last_evaluated_candle_ms = {}
+        self._last_logged_candle_ms = {}
+        self.last_sol_shield_check_ts = 0
+        self._last_safety_audit_ts = 0.0
+        self._last_orphan_alert_ts = 0.0
+        self._trade_lock = asyncio.Lock()
+        self.mirror_trader = None
+        self._limit_gap_clean_cache = set()
+
+    @property
+    def _tag_prefix(self) -> str:
+        return f"[{self.account_label}]"
+
+    def _own_symbol(self) -> str:
+        return "XRP/USDT" if os.getenv("BOT_MODE", "XRP") == "XRP" else "SOL/USDT"
+
     def log(self, message: str, level="INFO"):
-        print(f"[{datetime.now(timezone.utc).isoformat()}] {level}: {message}")
+        pref = f"{self._tag_prefix} " if self.account_id != 1 else ""
+        print(f"[{datetime.now(timezone.utc).isoformat()}] {level}: {pref}{message}", flush=True)
         db = SessionLocal()
-        db.add(SystemLog(level=level, message=message))
-        db.commit()
-        db.close()
+        try:
+            db.add(SystemLog(level=level, message=f"{pref}{message}"))
+            db.commit()
+        except Exception:
+            pass
+        finally:
+            db.close()
         
     async def get_active_configs(self):
         db = SessionLocal()
@@ -49,7 +90,8 @@ class TradingEngine:
         df = pd.DataFrame(data, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
         
         # 2. Determine entry price: if None or <= 0, use current live market price
-        if not entry_price or entry_price <= 0:
+        user_custom_limit = bool(entry_price and entry_price > 0)
+        if not user_custom_limit:
             ticker = await self.exchange.exchange.fetch_ticker(symbol)
             entry_price = float(ticker['last'])
             
@@ -72,20 +114,40 @@ class TradingEngine:
             df=df,
             target_rr=1.0,
             side=side,
-            tag=" (🧪 Test Khởi Chạy Thủ Công)"
+            tag=" (🧪 Test Khởi Chạy Thủ Công)",
+            order_type=("limit" if user_custom_limit else None),
         )
         return {"status": "ok", "message": f"Đã bắn lệnh test {side} {symbol} tại giá {entry_price:.4f} lên Binance & Telegram!"}
 
-    async def execute_trade(self, symbol: str, strategy: str, risk_pct: float, df: pd.DataFrame, target_rr: float, side: str = 'LONG', tag: str = "", entry_time=None):
+    async def execute_trade(self, symbol: str, strategy: str, risk_pct: float, df: pd.DataFrame, target_rr: float, side: str = 'LONG', tag: str = "", entry_time=None, skip_pre_close: bool = False, pre_close_reason: str = "Đóng vị thế cũ trước khi vào lệnh mới", order_type: str = None):
+        async with self._trade_lock:
+            await self._execute_trade_locked(
+                symbol=symbol,
+                strategy=strategy,
+                risk_pct=risk_pct,
+                df=df,
+                target_rr=target_rr,
+                side=side,
+                tag=tag,
+                entry_time=entry_time,
+                skip_pre_close=skip_pre_close,
+                pre_close_reason=pre_close_reason,
+                order_type=order_type,
+            )
+
+    async def _execute_trade_locked(self, symbol: str, strategy: str, risk_pct: float, df: pd.DataFrame, target_rr: float, side: str = 'LONG', tag: str = "", entry_time=None, skip_pre_close: bool = False, pre_close_reason: str = "Đóng vị thế cũ trước khi vào lệnh mới", order_type: str = None):
         entry_price = float(df["close"].iloc[-2])
-        
+
+        tp2_price = 0.0
         if strategy == "XRP":
             if side == 'LONG':
                 sl_price = entry_price * (1 - 0.0055)
-                tp_price = entry_price * (1 + 0.179)
+                tp_price = entry_price * (1 + 0.175)
+                tp2_price = entry_price * (1 + 0.335)
             else:
                 sl_price = entry_price * (1 + 0.0055)
-                tp_price = entry_price * (1 - 0.179)
+                tp_price = entry_price * (1 - 0.175)
+                tp2_price = entry_price * (1 - 0.335)
             risk_per_coin = abs(entry_price - sl_price)
         elif strategy == "SOL":
             from engine.strategies.sol_supertrend import get_sol_sl_prices
@@ -104,9 +166,8 @@ class TradingEngine:
         settings = db.query(Settings).first()
         v_wallet = db.query(VirtualWallet).filter_by(strategy=strategy).first()
         alloc_pct = v_wallet.allocation_pct if v_wallet else 50.0
-        cum_pnl = v_wallet.realized_pnl if v_wallet else 0.0
         db.close()
-        
+
         if settings and settings.risk_pct is not None:
             current_risk_pct = float(settings.risk_pct)
         elif risk_pct is not None:
@@ -114,68 +175,228 @@ class TradingEngine:
         else:
             current_risk_pct = 10.0
 
-        total_balance = await self.exchange.get_balance('USDT')
-        # SỬA LỖI ĐẾM KÉP PNL: total_balance đã bao gồm tiền lãi/lỗ thật trên sàn. 
-        # Không được cộng thêm cum_pnl (trong DB) vào nữa.
-        virtual_balance = max(1.0, total_balance * (alloc_pct / 100.0))
-        risk_amount = virtual_balance * (current_risk_pct / 100)
-        
+        # Hard Risk Cap: chặn tuyệt đối lỗi nhập nhầm risk quá lớn làm cháy tài khoản
+        clamped_risk = max(MIN_SAFE_RISK_PCT, min(MAX_SAFE_RISK_PCT, current_risk_pct))
+        if abs(clamped_risk - current_risk_pct) > 1e-6:
+            self.log(
+                f"[{symbol}] 🛡️ Risk cấu hình ({current_risk_pct}%) vượt giới hạn an toàn [{MIN_SAFE_RISK_PCT}%..{MAX_SAFE_RISK_PCT}%] -> tự động khóa về {clamped_risk}%!",
+                "WARNING",
+            )
+            current_risk_pct = clamped_risk
+
         if risk_per_coin <= 0:
             self.log(f"[{symbol}] Invalid risk per coin: {risk_per_coin}", "ERROR")
             return
-            
-        position_size = risk_amount / risk_per_coin
-        notional_value = position_size * entry_price
-        
-        # Calculate leverage with a 35% buffer for Binance maintenance margin and trading fees
-        required_leverage = int(notional_value / (virtual_balance * 0.65)) + 1
-        required_leverage = max(1, min(required_leverage, 75))
-        
-        self.log(f"[{symbol}] Signal detected! Executing {side}. Entry: {entry_price}, SL: {sl_price}, TP: {tp_price}, Size: {position_size:.4f} (Leverage: {required_leverage}x | Virtual Balance: ${virtual_balance:.2f} [{alloc_pct:.0f}%])")
-        
-        if self.exchange.api_key and self.exchange.secret_key:
-            # Lỗi 2: Đóng sạch vị thế và lệnh cũ trước khi đặt lệnh mới (tránh kẹt 2 đầu hoặc kẹt vị thế to)
-            await self.exchange.close_position(symbol)
-                
+
+        has_keys = bool(self.exchange.api_key and self.exchange.secret_key)
+
+        # KHÓA CHỐNG CHỒNG LỆNH 3 LỚP (DB + Vị thế thật Binance + Lệnh LIMIT chờ trên Binance)
+        if strategy == "XRP" and not tag:
+            db_dup = SessionLocal()
             try:
-                await self.exchange.exchange.set_margin_mode('CROSSED', symbol.replace('/', ''))
-            except:
+                open_db = db_dup.query(Trade).filter(
+                    Trade.account_id == self.account_id,
+                    Trade.symbol == symbol,
+                    Trade.status == "OPEN",
+                ).first()
+            finally:
+                db_dup.close()
+            if open_db:
+                self.log(f"[{symbol}] 🛡️ Chặn chồng lệnh (Lớp DB): đang có lệnh {open_db.side} #{open_db.id} OPEN.", "WARNING")
+                return
+            if has_keys:
+                live_pos = await self.exchange.get_symbol_position(symbol)
+                if live_pos is not None:
+                    self.log(f"[{symbol}] 🛡️ Chặn chồng lệnh (Lớp Sàn): Binance đang có vị thế {live_pos['side']} ({live_pos['amount']}) mở!", "WARNING")
+                    return
+                live_ords = await self.exchange.get_symbol_open_orders(symbol)
+                if not live_ords.get('ok'):
+                    self.log(f"[{symbol}] ⚠️ Không đọc được danh sách lệnh chờ Binance -> hủy mở lệnh mới để chống chồng lệnh!", "WARNING")
+                    return
+                has_resting_limit = any(o.get('type') == 'LIMIT' for o in live_ords.get('standard', []))
+                if has_resting_limit:
+                    self.log(f"[{symbol}] 🛡️ Chặn chồng lệnh (Lớp Lệnh Chờ): đang có lệnh LIMIT XRP chờ khớp trên sàn!", "WARNING")
+                    return
+
+        if has_keys and not skip_pre_close:
+            # Đóng sạch vị thế và lệnh cũ của riêng cặp này, đồng thời chốt sổ DB trước khi mở lệnh mới
+            await self.exchange.close_position(symbol)
+            await self._finalize_closed_trades_in_db(symbol, reason_note=pre_close_reason)
+
+        # Xác nhận thực tế trên sàn đã sạch vị thế (đặc biệt khi SOL đảo chiều) trước khi mở mới
+        if has_keys:
+            rem_pos = await self.exchange.get_symbol_position(symbol)
+            if rem_pos is not None:
+                self.log(f"[{symbol}] ⚠️ Phát hiện vị thế cũ {rem_pos['side']} ({rem_pos['amount']}) vẫn còn trên sàn -> thử đóng lại 1 lần nữa...", "WARNING")
+                await self.exchange.close_position(symbol)
+                await asyncio.sleep(0.6)
+                rem_pos = await self.exchange.get_symbol_position(symbol)
+                if rem_pos is not None:
+                    msg_abort = (
+                        f"🚨 <b>{self._tag_prefix} [{symbol}] DỪNG MỞ LỆNH MỚI ĐỂ CHỐNG CHỒNG LỆNH!</b>\n"
+                        f"Không đóng sạch được vị thế cũ {rem_pos['side']} ({rem_pos['amount']}). Kiểm tra Binance ngay!"
+                    )
+                    self.log(f"[{symbol}] DỪNG mở lệnh {side} vì vị thế cũ vẫn còn trên sàn!", "ERROR")
+                    await send_telegram_message(msg_abort)
+                    return
+
+        total_balance, free_balance = await self.exchange.get_balance_details('USDT')
+        virtual_balance = max(0.0, total_balance * (alloc_pct / 100.0))
+        risk_amount = virtual_balance * (current_risk_pct / 100.0)
+
+        position_size = risk_amount / risk_per_coin
+        desired_notional = position_size * entry_price
+        notional_value = desired_notional
+
+        if has_keys and notional_value < MIN_NOTIONAL_USD:
+            self.log(
+                f"[{symbol}] Bỏ qua lệnh {side}: Notional dự kiến ${notional_value:.2f} < mức tối thiểu sàn (${MIN_NOTIONAL_USD:.1f}) với vốn ${total_balance:.2f}.",
+                "WARNING",
+            )
+            await send_telegram_message(
+                f"ℹ️ <b>{self._tag_prefix} [{strategy}] BỎ QUA LỆNH {side} {symbol} (CHƯA ĐỦ VỐN TỐI THIỂU)</b>\n"
+                f"Ví hiện tại: ${total_balance:.2f} → Notional ${notional_value:.2f} &lt; ${MIN_NOTIONAL_USD:.1f} (tối thiểu Binance)."
+            )
+            return
+
+        # Lấy bảng phân tầng đòn bẩy (Leverage Brackets) trực tiếp từ Binance API
+        brackets = await self.exchange.get_leverage_brackets(symbol)
+        own_usable_margin = virtual_balance * 0.65
+        # Cho phép mượn thêm Free Margin nhàn rỗi (tối đa 88% free_balance thực tế trên sàn) để đặt cọc ký quỹ
+        # khi lên các Tier vốn lớn có trần đòn bẩy thấp (50x, 40x, 25x), trong khi SL Risk vẫn giữ cố định theo Ví Ảo
+        shared_usable_margin = max(own_usable_margin, free_balance * 0.88) if free_balance > 0 else own_usable_margin
+
+        target_bracket = brackets[-1]
+        for b in brackets:
+            if b['floor'] <= desired_notional <= b['cap']:
+                target_bracket = b
+                break
+
+        max_in_target = min(target_bracket['cap'], shared_usable_margin * target_bracket['max_lev'])
+        if desired_notional <= max_in_target:
+            min_lev_own = int(notional_value / max(1e-6, own_usable_margin)) + 1
+            if min_lev_own <= min(target_bracket['max_lev'], 75):
+                required_leverage = max(1, min(min_lev_own, target_bracket['max_lev'], 75))
+            else:
+                min_lev_shared = int(notional_value / max(1e-6, shared_usable_margin)) + 1
+                required_leverage = max(1, min(max(min_lev_shared, min(min_lev_own, 75)), target_bracket['max_lev']))
+        else:
+            best_feasible = 0.0
+            best_lev = target_bracket['max_lev']
+            for b in brackets:
+                cand = min(b['cap'], shared_usable_margin * b['max_lev'])
+                if cand >= b['floor'] and cand > best_feasible:
+                    best_feasible = cand
+                    best_lev = b['max_lev']
+            if best_feasible <= 0:
+                best_feasible = shared_usable_margin * brackets[0]['max_lev']
+                best_lev = brackets[0]['max_lev']
+            notional_value = min(desired_notional, best_feasible)
+            position_size = notional_value / entry_price
+            required_leverage = max(1, best_lev)
+            self.log(
+                f"[{symbol}] Tự động co khối lượng theo Tier Binance & Ký quỹ khả dụng: "
+                f"Notional ${desired_notional:,.2f} -> ${notional_value:,.2f} (Leverage {required_leverage}x, Usable Margin ${shared_usable_margin:,.2f})"
+            )
+
+        margin_needed = notional_value / max(1, required_leverage)
+        borrowed_margin = max(0.0, margin_needed - virtual_balance)
+        self.log(
+            f"[{symbol}] Signal detected! Executing {side}. Entry: {entry_price}, SL: {sl_price}, TP: {tp_price}, "
+            f"Size: {position_size:.4f} | Notional: ${notional_value:,.2f} | Leverage: {required_leverage}x (Tier Max {target_bracket['max_lev']}x) | "
+            f"Virtual Balance: ${virtual_balance:.2f} [{alloc_pct:.0f}%] | Free Margin: ${free_balance:.2f}"
+            + (f" (Mượn tạm ${borrowed_margin:.2f} ký quỹ nhàn rỗi)" if borrowed_margin > 0 else "")
+        )
+
+        actual_leverage = required_leverage
+        entry_order = None
+        if self.exchange.api_key and self.exchange.secret_key:
+            symbol_raw = symbol.replace('/', '')
+            try:
+                await self.exchange.exchange.set_margin_mode('CROSSED', symbol_raw)
+            except Exception:
                 pass
 
-            try:
-                await self.exchange.exchange.set_leverage(required_leverage, symbol.replace('/', ''))
-            except:
-                pass
-                
-            entry_order = await self.exchange.execute_full_trade(symbol, 'buy' if side == 'LONG' else 'sell', position_size, entry_price, sl_price, tp_price)
+            lev_candidates = []
+            for lv in [required_leverage, target_bracket['max_lev'], 75, 50, 40, 25, 20, 10]:
+                if 1 <= lv <= 100 and lv not in lev_candidates:
+                    lev_candidates.append(lv)
+            for lv in lev_candidates:
+                try:
+                    lev_res = await self.exchange.exchange.fapiPrivatePostLeverage({'symbol': symbol_raw, 'leverage': lv})
+                    actual_leverage = int(lev_res.get('leverage', lv)) if isinstance(lev_res, dict) else lv
+                    break
+                except Exception as e_lev:
+                    self.log(f"[{symbol}] Thử đặt đòn bẩy {lv}x không thành công ({e_lev}), tự động hạ bậc...", "WARNING")
+
+            if notional_value > shared_usable_margin * actual_leverage:
+                notional_value = shared_usable_margin * actual_leverage
+                position_size = notional_value / entry_price
+                self.log(f"[{symbol}] Đã đồng bộ lại Size={position_size:.4f} (Notional=${notional_value:,.2f}) khớp với đòn bẩy thực tế {actual_leverage}x.")
+
+            # Cả XRP & SOL đều dùng lệnh chờ LIMIT (chỉ hủy nếu chưa khớp mà giá đã tới vùng SL/TP)
+            entry_order_type = (order_type or "limit").lower()
+            entry_order = await self.exchange.execute_full_trade(symbol, 'buy' if side == 'LONG' else 'sell', position_size, entry_price, sl_price, tp_price, tp2_price=tp2_price, order_type=entry_order_type)
             if not entry_order:
-                self.log(f"[{symbol}] Đặt lệnh thất bại trên Binance! Kiểm tra số dư ký quỹ.", "ERROR")
+                err_detail = getattr(self.exchange, "last_error", None) or "Không rõ nguyên nhân (kiểm tra ký quỹ / kết nối Binance API)"
+                self.log(f"[{symbol}] Đặt lệnh thất bại trên Binance! Lý do: {err_detail}", "ERROR")
+                fail_tp_line = (
+                    f"<b>TP1 (50%):</b> {tp_price:.4f} (+17.5%)\n<b>TP2 (50%):</b> {tp2_price:.4f} (+33.5%)"
+                    if tp2_price > 0 else f"<b>Take Profit:</b> {tp_price:.4f}"
+                )
+                fail_msg = (
+                    f"⚠️ <b>{self._tag_prefix} CẢNH BÁO: ĐẶT LỆNH {strategy} THẤT BẠI TRÊN BINANCE!</b>{tag}\n\n"
+                    f"<b>Pair:</b> {symbol}\n"
+                    f"<b>Side:</b> {side}\n"
+                    f"<b>Entry dự kiến:</b> {entry_price:.4f}\n"
+                    f"<b>Stop Loss:</b> {sl_price:.4f}\n"
+                    f"{fail_tp_line}\n"
+                    f"<b>Volume (Notional):</b> ${notional_value:,.2f} ({actual_leverage}x)\n"
+                    f"<b>Risk:</b> {current_risk_pct}%\n"
+                    f"<b>❌ Lý do lỗi:</b> <code>{err_detail}</code>"
+                )
+                await send_telegram_message(fail_msg)
                 return
         else:
             self.log(f"[{symbol}] API keys NOT found. PAPER TRADING mode.")
 
-        message = (
-            f"🚀 <b>{strategy} SIGNAL DETECTED</b>{tag}\n\n"
-            f"<b>Pair:</b> {symbol}\n"
-            f"<b>Side:</b> {side}\n"
-            f"<b>Entry:</b> {entry_price:.4f}\n"
-            f"<b>Stop Loss:</b> {sl_price:.4f}\n"
-            f"<b>Take Profit:</b> {tp_price:.4f}\n"
-            f"<b>Risk:</b> {risk_pct}%"
+        tp_warn = ""
+        if isinstance(entry_order, dict) and entry_order.get('_tp_placed') is False:
+            tp_warn = f"\n⚠️ <b>Cảnh báo TP:</b> Chưa đặt được TP ({entry_order.get('_tp_error')}) — Watchdog 60s sẽ tự đặt bù!"
+            self.log(f"[{symbol}] Cảnh báo chưa đặt được TP ({entry_order.get('_tp_error')}), SL đã an toàn; Watchdog sẽ tự đặt bù.", "WARNING")
+
+        tp_line = (
+            f"<b>TP1 (50%):</b> {tp_price:.4f} (+17.5%)\n<b>TP2 (50%):</b> {tp2_price:.4f} (+33.5%)"
+            if tp2_price > 0 else f"<b>Take Profit:</b> {tp_price:.4f}"
         )
-        
+        saved_entry = float(entry_order.get('_fill_price') or entry_price) if isinstance(entry_order, dict) else entry_price
+        used_order_type = (entry_order.get('_order_type') if isinstance(entry_order, dict) else None) or "limit"
+        message = (
+            f"🚀 <b>{self._tag_prefix} {strategy} SIGNAL DETECTED</b>{tag}\n\n"
+            f"<b>Pair:</b> {symbol}\n"
+            f"<b>Side:</b> {side} ({used_order_type.upper()})\n"
+            f"<b>Entry:</b> {saved_entry:.4f}\n"
+            f"<b>Stop Loss:</b> {sl_price:.4f}\n"
+            f"{tp_line}\n"
+            f"<b>Volume (Notional):</b> ${notional_value:,.2f} ({actual_leverage}x)\n"
+            f"<b>Risk:</b> {current_risk_pct}%{tp_warn}"
+        )
+
         # Log to DB
         db = SessionLocal()
-        from datetime import datetime
-        now_local = datetime.now() # naive local time
+        now_local = datetime.now() # naive local time (VPS UTC+7)
+        saved_size = float(entry_order.get('_formatted_amount') or position_size) if isinstance(entry_order, dict) else position_size
+        saved_sl = float(entry_order.get('_formatted_sl') or sl_price) if isinstance(entry_order, dict) else sl_price
+        saved_tp = float(entry_order.get('_formatted_tp') or tp_price) if isinstance(entry_order, dict) else tp_price
         trade = Trade(
+            account_id=self.account_id,
             symbol=symbol,
             strategy=strategy,
             side=side,
-            entry_price=entry_price,
-            stop_loss=sl_price,
-            take_profit=tp_price,
-            size=position_size,
+            entry_price=saved_entry,
+            stop_loss=saved_sl,
+            take_profit=saved_tp,
+            size=saved_size,
             status="OPEN",
             entry_time=entry_time or now_local
         )
@@ -301,92 +522,927 @@ class TradingEngine:
         self.log("Engine is now waiting for WebSocket candle close events...")
 
 
-    async def manage_open_trades(self):
-        db = SessionLocal()
-        open_trades = db.query(Trade).filter(Trade.status == "OPEN").all()
-        if not open_trades:
-            db.close()
-            return
-            
+    async def _cancel_orders_for_position_side(self, symbol_raw: str, position_side: str, open_orders_cache=None):
+        """Chỉ hủy đúng lệnh thường và Algo order thuộc positionSide đã đóng, tuyệt đối không xóa nhầm lệnh chiều ngược lại."""
         try:
-            # Lấy danh sách lệnh đang chờ
-            open_orders = await self.exchange.exchange.fapiPrivateGetOpenOrders()
-            # Lấy vị thế hiện tại
-            positions = await self.exchange.exchange.fapiPrivateV2GetPositionRisk()
-        except Exception as e:
-            self.log(f"Error fetching Binance status in manage_open_trades: {e}", "ERROR")
-            db.close()
-            return
-            
-        for trade in open_trades:
-            symbol_raw = trade.symbol.replace('/', '')
-            # Tìm xem có lệnh chờ nào của cặp này không
-            orders_for_symbol = [o for o in open_orders if o['symbol'] == symbol_raw]
-            
-            # Kiểm tra xem có đang có vị thế (position) không
-            position_side = "LONG" if trade.side == "LONG" else "SHORT"
-            pos = next((p for p in positions if p['symbol'] == symbol_raw and p['positionSide'] == position_side), None)
-            
-            position_amt = float(pos['positionAmt']) if pos else 0.0
-            
-            # Nếu vị thế = 0 và không còn lệnh chờ nào -> Lệnh đã kết thúc (Cắn SL/TP hoặc bị hủy)
-            if position_amt == 0 and len(orders_for_symbol) == 0:
-                self.log(f"[{trade.symbol}] Trade {trade.side} has been CLOSED/CANCELED.")
-                trade.status = "CLOSED"
-                trade.exit_time = datetime.now()
-                # Có thể gọi API hủy tất cả lệnh 1 lần nữa để dọn rác
-                try:
-                    await self.exchange.exchange.fapiPrivateDeleteAllOpenOrders({'symbol': symbol_raw})
-                    await self.exchange.exchange.fapiPrivateDeleteAlgoOpenOrders({'symbol': symbol_raw})
-                except:
-                    pass
-                try:
-                    user_trades = await self.exchange.exchange.fapiPrivateGetUserTrades({'symbol': symbol_raw, 'limit': 5})
-                    recent_pnl = sum(float(t.get('realizedPnl', 0)) - float(t.get('commission', 0)) for t in user_trades[-2:])
-                    trade.pnl = round(recent_pnl, 4)
-                    v_wallet = db.query(VirtualWallet).filter_by(strategy=trade.strategy).first()
-                    if v_wallet:
-                        v_wallet.realized_pnl = round(v_wallet.realized_pnl + trade.pnl, 4)
-                        self.log(f"[{trade.symbol}] Cập nhật ví ảo {trade.strategy}: PnL {trade.pnl:+.4f} USDT | Tổng PnL: {v_wallet.realized_pnl:+.4f} USDT")
-                except Exception:
-                    pass
-            
-            # Nếu vị thế = 0 nhưng vẫn CÒN lệnh chờ (Ví dụ: cắn SL rồi nhưng lệnh TP vẫn còn treo)
-            elif position_amt == 0 and len(orders_for_symbol) > 0:
-                # Kiểm tra xem lệnh Limit Entry còn treo không (chưa vào được lệnh)
-                is_entry_unfilled = any(o['type'] == 'LIMIT' and o['side'] == ('BUY' if trade.side == 'LONG' else 'SELL') for o in orders_for_symbol)
-                
-                if not is_entry_unfilled:
-                    # Đã vào lệnh xong, và giờ vị thế = 0 -> Đã cắn SL hoặc TP!
-                    self.log(f"[{trade.symbol}] Hit SL/TP! Canceling remaining leftover orders...")
+            normal_orders = open_orders_cache
+            if normal_orders is None:
+                all_open = await self.exchange.exchange.fapiPrivateGetOpenOrders({'symbol': symbol_raw})
+                normal_orders = [
+                    o for o in (all_open or [])
+                    if o.get('symbol') == symbol_raw and o.get('positionSide', 'BOTH') in (position_side, 'BOTH')
+                ]
+            for o in (normal_orders or []):
+                if o.get('positionSide', 'BOTH') in (position_side, 'BOTH') and o.get('orderId') is not None:
                     try:
-                        await self.exchange.exchange.fapiPrivateDeleteAllOpenOrders({'symbol': symbol_raw})
-                        await self.exchange.exchange.fapiPrivateDeleteAlgoOpenOrders({'symbol': symbol_raw})
-                    except:
+                        await self.exchange.exchange.fapiPrivateDeleteOrder({
+                            'symbol': symbol_raw,
+                            'orderId': o['orderId']
+                        })
+                    except Exception:
                         pass
-                    trade.status = "CLOSED"
-                    trade.exit_time = datetime.now()
+        except Exception:
+            pass
+
+        try:
+            algo_orders = await self.exchange.exchange.fapiPrivateGetOpenAlgoOrders({'symbol': symbol_raw})
+            for ao in (algo_orders or []):
+                if ao.get('positionSide', 'BOTH') in (position_side, 'BOTH') and ao.get('algoId') is not None:
                     try:
-                        # Điểm 4: Sửa lỗi tính PnL ngây thơ (partial fills)
-                        entry_ts_ms = int(trade.entry_time.timestamp() * 1000) - 5000
-                        user_trades = await self.exchange.exchange.fapiPrivateGetUserTrades({'symbol': symbol_raw, 'limit': 30})
-                        valid_trades = [t for t in user_trades if t.get('time', 0) >= entry_ts_ms]
-                        
-                        recent_pnl = sum(float(t.get('realizedPnl', 0)) - float(t.get('commission', 0)) for t in valid_trades)
-                        trade.pnl = round(recent_pnl, 4)
-                        v_wallet = db.query(VirtualWallet).filter_by(strategy=trade.strategy).first()
-                        if v_wallet:
-                            v_wallet.realized_pnl = round(v_wallet.realized_pnl + trade.pnl, 4)
-                            self.log(f"[{trade.symbol}] Cập nhật ví ảo {trade.strategy}: PnL {trade.pnl:+.4f} USDT | Tổng PnL: {v_wallet.realized_pnl:+.4f} USDT (Tính từ {len(valid_trades)} lần khớp lệnh)")
-                    except Exception as e:
-                        self.log(f"[{trade.symbol}] Lỗi tính PnL: {e}", "ERROR")
+                        await self.exchange.exchange.fapiPrivateDeleteAlgoOrder({
+                            'symbol': symbol_raw,
+                            'algoId': ao['algoId']
+                        })
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 
-        db.commit()
-        db.close()
+    async def _record_closed_trade_pnl(self, db, trade: Trade, reason_note: str = ""):
+        """Fetch exact Binance PnL (including entry/exit fees & all 8h funding even for >7d trades) and close DB trade."""
+        trade.status = "CLOSED"
+        trade.exit_time = datetime.now()
+        try:
+            entry_ts_ms = int(trade.entry_time.timestamp() * 1000) if trade.entry_time else int(_time_mod.time() * 1000) - 60_000
+            summary = {
+                'has_fills': False, 'exit_price': None, 'realized_pnl': 0.0,
+                'commission': 0.0, 'funding_fee': 0.0, 'net_pnl': 0.0, 'fill_count': 0,
+            }
+            if self.exchange.api_key and self.exchange.secret_key:
+                await asyncio.sleep(2.0)
+                summary = await self.exchange.fetch_closed_trade_summary(trade.symbol, entry_ts_ms, trade.side)
+                if not summary['has_fills']:
+                    await asyncio.sleep(2.0)
+                    summary = await self.exchange.fetch_closed_trade_summary(trade.symbol, entry_ts_ms, trade.side)
 
-    async def on_candle_closed(self, bot_mode="XRP"):
-        self.log(f"Candle closed event received for {bot_mode}! Processing signals...")
-        await self.manage_open_trades()
+            if summary['exit_price']:
+                trade.exit_price = round(float(summary['exit_price']), 5)
+            trade.pnl = round(float(summary['net_pnl']), 4)
+
+            v_wallet = db.query(VirtualWallet).filter_by(strategy=trade.strategy).first() if self.account_id == 1 else None
+            if v_wallet:
+                v_wallet.realized_pnl = round(v_wallet.realized_pnl + trade.pnl, 4)
+            db.commit()
+
+            note_suffix = f" ({reason_note})" if reason_note else ""
+            self.log(
+                f"[{trade.symbol}] Đã chốt sổ DB lệnh {trade.side}{note_suffix}: "
+                f"Exit={trade.exit_price or 'N/A'} | PnL ròng={trade.pnl:+.4f} USDT "
+                f"(Gross={summary['realized_pnl']:+.4f}, Phí={summary['commission']:+.4f}, Fund={summary['funding_fee']:+.4f})"
+            )
+            if summary['has_fills']:
+                icon_close = "✅" if trade.pnl >= 0 else "❌"
+                exit_p_str = f"{trade.exit_price:.4f}" if trade.exit_price else "N/A"
+                reason_line = f"<b>Lý do:</b> {reason_note}\n" if reason_note else ""
+                wallet_line = f"\n<b>Tổng PnL Ví {trade.strategy}:</b> {v_wallet.realized_pnl:+.4f} USDT" if v_wallet else ""
+                close_msg = (
+                    f"{icon_close} <b>{self._tag_prefix} ĐÃ ĐÓNG LỆNH {trade.symbol} ({trade.side})</b>\n\n"
+                    f"{reason_line}"
+                    f"<b>Entry:</b> {trade.entry_price:.4f}\n"
+                    f"<b>Exit TB:</b> {exit_p_str}\n"
+                    f"<b>PnL thực tế (phí+funding):</b> {trade.pnl:+.4f} USDT "
+                    f"(<i>phí {summary['commission']:+.2f}$, fund {summary['funding_fee']:+.2f}$</i>)"
+                    f"{wallet_line}"
+                )
+                await send_telegram_message(close_msg)
+        except Exception as e_fin:
+            db.commit()
+            self.log(f"[{trade.symbol}] Lỗi tính PnL khi chốt sổ lệnh: {e_fin}", "ERROR")
+
+    async def _finalize_closed_trades_in_db(self, symbol: str, reason_note: str = "") -> int:
+        """Chốt sổ toàn bộ dòng Trade đang OPEN của symbol (đúng account_id) sau khi đã đóng vị thế trên sàn."""
+        db = SessionLocal()
+        try:
+            open_trades = db.query(Trade).filter(
+                Trade.account_id == self.account_id,
+                Trade.symbol == symbol,
+                Trade.status == "OPEN",
+            ).all()
+            if not open_trades:
+                return 0
+            closed_count = 0
+            for trade in open_trades:
+                await self._record_closed_trade_pnl(db, trade, reason_note=reason_note)
+                closed_count += 1
+            return closed_count
+        finally:
+            db.close()
+
+    async def _run_safety_watchdog(self, db, open_trades, positions, open_orders):
+        """Tuần tra an toàn mỗi 60s strictly scoped to this bot's own symbol (XRP or SOL):
+        1) Phát hiện vị thế mồ côi trên Binance không có trong DB -> cảnh báo Telegram khẩn.
+        2) Dọn lệnh điều kiện (SL/TP) mồ côi khi đã phẳng vị thế & không có lệnh Limit chờ.
+        3) Tự đặt bù STOP_MARKET (SL) hoặc TAKE_PROFIT_MARKET (TP cho XRP) nếu bị thiếu trên sàn
+           (CHỈ tự đặt bù khi API get_symbol_open_orders trả ok=True để tuyệt đối không đặt trùng!).
+        """
+        if not (self.exchange.api_key and self.exchange.secret_key):
+            return
+        now_ts = _time_mod.time()
+        if now_ts - self._last_safety_audit_ts < 60.0:
+            return
+        self._last_safety_audit_ts = now_ts
+
+        own_symbol = self._own_symbol()
+        own_raw = own_symbol.replace('/', '')
+        ords = await self.exchange.get_symbol_open_orders(own_symbol)
+        if not ords.get('ok'):
+            return  # Tuyệt đối bỏ qua auto-heal nếu API đọc lệnh bị lỗi/lag (chống đặt trùng SL/TP!)
+
+        std_ords = ords.get('standard', [])
+        algo_ords = ords.get('algo', [])
+
+        # Tìm tất cả vị thế thật đang mở của riêng own_symbol trên Binance
+        live_sym_positions = [
+            p for p in (positions or [])
+            if p.get('symbol') == own_raw and abs(float(p.get('positionAmt') or 0.0)) > 0
+        ]
+        own_db_trades = [t for t in (open_trades or []) if t.symbol == own_symbol and t.status == "OPEN"]
+
+        # 1. Phát hiện vị thế MỒ CÔI (có trên Binance nhưng không có trong DB!)
+        if live_sym_positions and not own_db_trades:
+            if now_ts - self._last_orphan_alert_ts >= 600.0:
+                self._last_orphan_alert_ts = now_ts
+                for lp in live_sym_positions:
+                    amt = float(lp['positionAmt'])
+                    side_str = 'LONG' if amt > 0 else 'SHORT'
+                    pside = lp.get('positionSide', 'BOTH')
+                    has_any_sl = any(
+                        a.get('orderType') == 'STOP_MARKET' and a.get('positionSide', 'BOTH') in (pside, 'BOTH')
+                        for a in algo_ords
+                    ) or any(
+                        o.get('type') == 'STOP_MARKET' and o.get('positionSide', 'BOTH') in (pside, 'BOTH')
+                        for o in std_ords
+                    )
+                    sl_txt = "✅ Có SL trên sàn" if has_any_sl else "❌ KHÔNG CÓ SL TRÊN SÀN!"
+                    msg = (
+                        f"🚨 <b>{self._tag_prefix} CẢNH BÁO WATCHDOG: PHÁT HIỆN VỊ THẾ MỒ CÔI {own_symbol}!</b>\n"
+                        f"<b>Vị thế sàn:</b> {side_str} {abs(amt)} @ {lp.get('entryPrice')} (Mark: {lp.get('markPrice')})\n"
+                        f"<b>Trạng thái SL:</b> {sl_txt}\n"
+                        f"<i>Vị thế này không có trong DB bot — hãy kiểm tra Binance ngay!</i>"
+                    )
+                    self.log(f"[{own_symbol}] WATCHDOG: Phát hiện vị thế mồ côi {side_str} {abs(amt)} ({sl_txt})", "ERROR")
+                    await send_telegram_message(msg)
+            return
+
+        # 2. Khi PHẲNG hoàn toàn (0 vị thế sàn, 0 DB OPEN, 0 lệnh LIMIT chờ) nhưng còn sót lệnh điều kiện SL/TP -> tự dọn!
+        if not live_sym_positions and not own_db_trades:
+            has_limit = any(o.get('type') == 'LIMIT' for o in std_ords)
+            orphan_cond = [
+                a for a in algo_ords if a.get('orderType') in ('STOP_MARKET', 'TAKE_PROFIT_MARKET')
+            ] + [
+                o for o in std_ords if o.get('type') in ('STOP_MARKET', 'TAKE_PROFIT_MARKET')
+            ]
+            if not has_limit and orphan_cond:
+                self.log(f"[{own_symbol}] 🧹 Watchdog phát hiện {len(orphan_cond)} lệnh SL/TP mồ côi khi đã phẳng vị thế -> tự dọn sạch!", "WARNING")
+                for side_clean in ('LONG', 'SHORT'):
+                    await self._cancel_orders_for_position_side(own_raw, side_clean)
+            return
+
+        # 3. Kiểm tra & tự đặt bù SL / TP bị thiếu cho vị thế đang mở hợp lệ
+        for trade in own_db_trades:
+            pos_side = 'LONG' if trade.side == 'LONG' else 'SHORT'
+            pos = next(
+                (p for p in live_sym_positions if p.get('positionSide', 'BOTH') in (pos_side, 'BOTH')),
+                None,
+            )
+            if pos is None:
+                continue  # Lệnh Limit chưa khớp hoặc vừa đóng (đã được nhánh chính xử lý)
+            cur_amt = abs(float(pos['positionAmt']))
+            mark_p = float(pos.get('markPrice') or 0.0)
+            entry_p = float(pos.get('entryPrice') or trade.entry_price or 0.0)
+
+            has_sl = any(
+                a.get('orderType') == 'STOP_MARKET' and a.get('positionSide', 'BOTH') in (pos_side, 'BOTH')
+                for a in algo_ords
+            ) or any(
+                o.get('type') == 'STOP_MARKET' and o.get('positionSide', 'BOTH') in (pos_side, 'BOTH')
+                for o in std_ords
+            )
+            if not has_sl and trade.stop_loss and trade.stop_loss > 0:
+                safe_sl = (
+                    (trade.side == 'LONG' and mark_p > trade.stop_loss)
+                    or (trade.side == 'SHORT' and mark_p < trade.stop_loss)
+                ) if mark_p > 0 else True
+                if safe_sl:
+                    healed = await self.exchange.place_conditional_order(
+                        own_symbol, 'STOP_MARKET', trade.side, cur_amt, trade.stop_loss
+                    )
+                    if healed:
+                        self.log(f"[{own_symbol}] 🛡️ WATCHDOG đã tự khôi phục STOP_MARKET SL bị thiếu tại {trade.stop_loss} ({cur_amt}).", "WARNING")
+                        await send_telegram_message(
+                            f"🛡️ <b>{self._tag_prefix} [WATCHDOG — {own_symbol}] ĐÃ TỰ KHÔI PHỤC SL BỊ THIẾU!</b>\n"
+                            f"<b>Side:</b> {trade.side} | <b>SL:</b> {trade.stop_loss} | <b>Size:</b> {cur_amt}"
+                        )
+                else:
+                    self.log(
+                        f"[{own_symbol}] 🚨 WATCHDOG KHẨN: Thiếu SL và giá Mark ({mark_p}) đã vượt qua mốc SL DB ({trade.stop_loss})!",
+                        "ERROR",
+                    )
+                    await send_telegram_message(
+                        f"🚨 <b>{self._tag_prefix} [KHẨN — {own_symbol}] THIẾU SL & GIÁ ĐÃ VƯỢT MỐC SL!</b>\n"
+                        f"<b>Side:</b> {trade.side} | <b>Mark:</b> {mark_p} | <b>SL DB:</b> {trade.stop_loss}\n"
+                        f"<i>Kiểm tra ngay trên Binance!</i>"
+                    )
+
+            # Kiểm tra & tự đặt bù TP cho XRP (SOL không dùng TP cứng)
+            if own_symbol == "XRP/USDT" and trade.take_profit and trade.take_profit > 0 and entry_p > 0:
+                has_tp = any(
+                    a.get('orderType') == 'TAKE_PROFIT_MARKET' and a.get('positionSide', 'BOTH') in (pos_side, 'BOTH')
+                    for a in algo_ords
+                ) or any(
+                    o.get('type') == 'TAKE_PROFIT_MARKET' and o.get('positionSide', 'BOTH') in (pos_side, 'BOTH')
+                    for o in std_ords
+                )
+                if not has_tp:
+                    init_sz = float(trade.size or cur_amt)
+                    tp1_px = entry_p * (1.175 if trade.side == 'LONG' else 0.825)
+                    tp2_px = entry_p * (1.335 if trade.side == 'LONG' else 0.665)
+                    healed_any = False
+                    if cur_amt > init_sz * 0.65:
+                        safe_tp1 = ((trade.side == 'LONG' and mark_p < tp1_px) or (trade.side == 'SHORT' and mark_p > tp1_px)) if mark_p > 0 else True
+                        safe_tp2 = ((trade.side == 'LONG' and mark_p < tp2_px) or (trade.side == 'SHORT' and mark_p > tp2_px)) if mark_p > 0 else True
+                        if safe_tp1 and safe_tp2:
+                            a1 = float(self.exchange.exchange.amount_to_precision(own_symbol, cur_amt * 0.5))
+                            a2 = float(self.exchange.exchange.amount_to_precision(own_symbol, cur_amt - a1))
+                            r1 = await self.exchange.place_conditional_order(own_symbol, 'TAKE_PROFIT_MARKET', trade.side, a1, tp1_px)
+                            r2 = await self.exchange.place_conditional_order(own_symbol, 'TAKE_PROFIT_MARKET', trade.side, a2, tp2_px)
+                            healed_any = bool(r1 or r2)
+                    else:
+                        safe_tp2 = ((trade.side == 'LONG' and mark_p < tp2_px) or (trade.side == 'SHORT' and mark_p > tp2_px)) if mark_p > 0 else True
+                        if safe_tp2:
+                            r2 = await self.exchange.place_conditional_order(own_symbol, 'TAKE_PROFIT_MARKET', trade.side, cur_amt, tp2_px)
+                            healed_any = bool(r2)
+                    if healed_any:
+                        self.log(f"[{own_symbol}] 🔧 WATCHDOG đã tự đặt bù TAKE_PROFIT_MARKET bị thiếu cho vị thế {trade.side} ({cur_amt}).", "WARNING")
+                        await send_telegram_message(
+                            f"🔧 <b>{self._tag_prefix} [WATCHDOG — {own_symbol}] ĐÃ TỰ ĐẶT BÙ TP BỊ THIẾU!</b>\n"
+                            f"<b>Side:</b> {trade.side} | <b>Size:</b> {cur_amt}"
+                        )
+
+    @staticmethod
+    def _eval_limit_hit_price(side: str, sl: float, tp: float, hi: float, lo: float, label: str = "râu nến sau vào lệnh"):
+        if side == "LONG":
+            if sl > 0 and lo > 0 and lo <= sl:
+                return "SL", f"{label} ({lo:.4f}) đã chạm vùng SL ({sl:.4f})"
+            if tp > 0 and hi > 0 and hi >= tp:
+                return "TP", f"{label} ({hi:.4f}) đã chạm vùng TP ({tp:.4f})"
+        else:
+            if sl > 0 and hi > 0 and hi >= sl:
+                return "SL", f"{label} ({hi:.4f}) đã chạm vùng SL ({sl:.4f})"
+            if tp > 0 and lo > 0 and lo <= tp:
+                return "TP", f"{label} ({lo:.4f}) đã chạm vùng TP ({tp:.4f})"
+        return None, ""
+
+    async def _check_partial_minute_agg_trades(
+        self,
+        symbol_raw: str,
+        side: str,
+        sl: float,
+        tp: float,
+        entry_ts_ms: int,
+        next_min_ms: int,
+    ):
+        """Kiểm tra chính xác từng tick (aggTrades) trong khoảng [entry_ts_ms, next_min_ms)
+        của cây nến 1m đầu tiên để bắt râu chạm SL/TP sau khi đặt lệnh mà KHÔNG bắt nhầm râu trước khi đặt lệnh.
+        Returns (reason_code, detail_str, complete).
+        """
+        max_pages = 10
+        from_id = None
+        for page in range(max_pages):
+            if page == 0:
+                params = {
+                    'symbol': symbol_raw,
+                    'startTime': entry_ts_ms,
+                    'endTime': next_min_ms - 1,
+                    'limit': 1000,
+                }
+            else:
+                params = {
+                    'symbol': symbol_raw,
+                    'fromId': from_id,
+                    'limit': 1000,
+                }
+            batch = await self.exchange.exchange.fapiPublicGetAggTrades(params)
+            if not batch:
+                return None, "", True
+            reached_end = False
+            for tr in batch:
+                ts = int(tr.get('T') or 0)
+                if ts < entry_ts_ms:
+                    continue
+                if ts >= next_min_ms:
+                    reached_end = True
+                    break
+                px = float(tr.get('p') or 0.0)
+                if px <= 0:
+                    continue
+                hit_code, hit_detail = self._eval_limit_hit_price(
+                    side, sl, tp, px, px, label="giá khớp nến đầu sau vào lệnh"
+                )
+                if hit_code:
+                    return hit_code, hit_detail, True
+            if reached_end or len(batch) < 1000:
+                return None, "", True
+            last_id = int(batch[-1].get('a') or 0)
+            if last_id <= 0:
+                return None, "", False
+            from_id = last_id + 1
+        return None, "", False
+
+    async def _check_unfilled_limit_invalidated(self, trade: Trade, mark_p: float, entry_limit_orders=None):
+        """Kiểm tra lệnh chờ LIMIT chưa khớp đã bị vô hiệu hóa do giá chạm vùng SL hoặc TP hay chưa.
+        Returns (reason_code, detail_str) -> reason_code in ('SL', 'TP') or (None, '').
+        KHÔNG hủy theo thời gian!
+        """
+        sl = float(trade.stop_loss or 0.0)
+        tp = float(trade.take_profit or 0.0)
+        side = trade.side
+
+        # 1) Kiểm tra trực tiếp giá Mark hiện tại (tức thời, 0 tốn API)
+        if mark_p and mark_p > 0:
+            if side == "LONG":
+                if sl > 0 and mark_p <= sl:
+                    return "SL", f"giá Mark ({mark_p:.4f}) đã chạm vùng SL ({sl:.4f})"
+                if tp > 0 and mark_p >= tp:
+                    return "TP", f"giá Mark ({mark_p:.4f}) đã chạm vùng TP ({tp:.4f})"
+            else:
+                if sl > 0 and mark_p >= sl:
+                    return "SL", f"giá Mark ({mark_p:.4f}) đã chạm vùng SL ({sl:.4f})"
+                if tp > 0 and mark_p <= tp:
+                    return "TP", f"giá Mark ({mark_p:.4f}) đã chạm vùng TP ({tp:.4f})"
+
+        # 2) Kiểm tra râu nến sau thời điểm đặt lệnh (bắt trường hợp giật râu chạm SL/TP giữa 2 nhịp 30s,
+        #    bao gồm cả cây nến đầu tiên chứa thời điểm đặt lệnh mà không bắt nhầm biến động trước khi đặt Limit)
+        if sl <= 0 and tp <= 0:
+            return None, ""
+
+        entry_ts_ms = 0
+        for lo in (entry_limit_orders or []):
+            try:
+                t_ms = int(lo.get('time') or 0)
+                if t_ms > 0 and (entry_ts_ms == 0 or t_ms < entry_ts_ms):
+                    entry_ts_ms = t_ms
+            except (TypeError, ValueError):
+                pass
+        if entry_ts_ms <= 0 and trade.entry_time:
+            entry_ts_ms = int(trade.entry_time.timestamp() * 1000)
+        if entry_ts_ms <= 0:
+            return None, ""
+
+        try:
+            now_ms = int(_time_mod.time() * 1000)
+            age_sec = max(0.0, (now_ms - entry_ts_ms) / 1000.0)
+            if age_sec < 12 * 3600:
+                tf, tf_ms = "1m", 60_000
+                limit = min(1000, int(age_sec // 60) + 15)
+            elif age_sec < 4 * 86400:
+                tf, tf_ms = "5m", 300_000
+                limit = min(1500, int(age_sec // 300) + 15)
+            else:
+                tf, tf_ms = "1h", 3_600_000
+                limit = min(1500, int(age_sec // 3600) + 15)
+
+            candles = await self.exchange.fetch_ohlcv(trade.symbol, tf, limit, fresh=True)
+            next_main_ms = entry_ts_ms if (entry_ts_ms % tf_ms == 0) else ((entry_ts_ms // tf_ms) + 1) * tf_ms
+
+            # 2a) Kiểm tra toàn bộ các cây nến hoàn chỉnh mở từ next_main_ms trở đi
+            bars_after = [c for c in (candles or []) if int(c[0]) >= next_main_ms]
+            if bars_after:
+                hi = max(float(c[2]) for c in bars_after)
+                lows = [float(c[3]) for c in bars_after if float(c[3]) > 0]
+                lo = min(lows) if lows else 0.0
+                hit_code, hit_detail = self._eval_limit_hit_price(side, sl, tp, hi, lo)
+                if hit_code:
+                    return hit_code, hit_detail
+
+            # 2b) Vá kẽ hở cây nến đầu tiên [entry_ts_ms, next_main_ms) mà không gây hủy oan bởi râu trước entry_ts_ms
+            if entry_ts_ms < next_main_ms:
+                gap_cache = getattr(self, "_limit_gap_clean_cache", None)
+                if gap_cache is None:
+                    gap_cache = set()
+                    self._limit_gap_clean_cache = gap_cache
+                gap_cache_key = (trade.id, entry_ts_ms, sl, tp, next_main_ms)
+                if gap_cache_key not in gap_cache:
+                    cur_min_ms = (entry_ts_ms // 60_000) * 60_000
+                    next_min_ms = cur_min_ms + 60_000
+                    symbol_raw = trade.symbol.replace('/', '')
+
+                    if tf == "1m":
+                        gap_1m_bars = [c for c in (candles or []) if cur_min_ms <= int(c[0]) < next_main_ms]
+                    else:
+                        gap_1m_bars = await self.exchange.exchange.fapiPublicGetKlines({
+                            'symbol': symbol_raw,
+                            'interval': '1m',
+                            'startTime': cur_min_ms,
+                            'endTime': next_main_ms - 1,
+                            'limit': 65,
+                        }) or []
+
+                    # Các cây nến 1m hoàn chỉnh mở sau phút đặt lệnh (next_min_ms .. next_main_ms - 1)
+                    full_gap_1m = [c for c in gap_1m_bars if next_min_ms <= int(c[0]) < next_main_ms]
+                    if full_gap_1m:
+                        hi_g = max(float(c[2]) for c in full_gap_1m)
+                        lows_g = [float(c[3]) for c in full_gap_1m if float(c[3]) > 0]
+                        lo_g = min(lows_g) if lows_g else 0.0
+                        hit_code, hit_detail = self._eval_limit_hit_price(side, sl, tp, hi_g, lo_g)
+                        if hit_code:
+                            return hit_code, hit_detail
+
+                    # Đúng cây nến 1m chứa entry_ts_ms: chỉ query aggTrades nếu râu của chính phút đó chạm SL/TP
+                    partial_bar = next((c for c in gap_1m_bars if int(c[0]) == cur_min_ms), None)
+                    gap_verified_clean = False
+                    if partial_bar is not None:
+                        p_hi = float(partial_bar[2])
+                        p_lo = float(partial_bar[3])
+                        p_hit, p_detail = self._eval_limit_hit_price(
+                            side, sl, tp, p_hi, p_lo, label="râu nến đầu sau vào lệnh"
+                        )
+                        if not p_hit:
+                            gap_verified_clean = True
+                        elif entry_ts_ms <= cur_min_ms:
+                            return p_hit, p_detail
+                        else:
+                            t_hit, t_detail, complete = await self._check_partial_minute_agg_trades(
+                                symbol_raw, side, sl, tp, entry_ts_ms, next_min_ms
+                            )
+                            if t_hit:
+                                return t_hit, t_detail
+                            gap_verified_clean = complete
+
+                    expected_full = (next_main_ms - next_min_ms) // 60_000
+                    has_full_bars = (expected_full <= 0 or len(full_gap_1m) > 0)
+                    if gap_verified_clean and has_full_bars and now_ms >= next_main_ms + 5000:
+                        if len(gap_cache) > 200:
+                            gap_cache.clear()
+                        gap_cache.add(gap_cache_key)
+        except Exception as e_chk:
+            self.log(f"[{trade.symbol}] Cảnh báo kiểm tra vùng SL/TP cho lệnh chờ LIMIT: {e_chk}", "WARNING")
+
+        return None, ""
+
+    async def manage_open_trades(self):
+        async with self._trade_lock:
+            await self._manage_open_trades_locked()
+
+    async def _manage_open_trades_locked(self):
+        db = SessionLocal()
+        try:
+            open_trades = db.query(Trade).filter(
+                Trade.account_id == self.account_id,
+                Trade.status == "OPEN",
+            ).all()
+            now_ts = _time_mod.time()
+            need_watchdog = (now_ts - self._last_safety_audit_ts >= 60.0) and bool(self.exchange.api_key and self.exchange.secret_key)
+            if not open_trades and not need_watchdog:
+                return
+
+            try:
+                open_orders = await self.exchange.exchange.fapiPrivateGetOpenOrders()
+                positions = await self.exchange.exchange.fapiPrivateV2GetPositionRisk()
+            except Exception as e:
+                self.log(f"Error fetching Binance status in manage_open_trades: {e}", "ERROR")
+                await self.exchange.reset_session()
+                return
+
+            for trade in open_trades:
+                symbol_raw = trade.symbol.replace('/', '')
+                position_side = "LONG" if trade.side == "LONG" else "SHORT"
+                orders_for_symbol = [
+                    o for o in (open_orders or [])
+                    if o['symbol'] == symbol_raw
+                    and o.get('positionSide', 'BOTH') in (position_side, 'BOTH')
+                ]
+
+                pos = next((p for p in (positions or []) if p['symbol'] == symbol_raw and p['positionSide'] == position_side), None)
+                position_amt = float(pos['positionAmt']) if pos else 0.0
+
+                entry_limit_orders = [
+                    o for o in orders_for_symbol
+                    if o.get('type') == 'LIMIT' and o.get('side') == ('BUY' if trade.side == 'LONG' else 'SELL')
+                ]
+                is_entry_unfilled = len(entry_limit_orders) > 0
+                mark_p_live = float(pos.get('markPrice') or 0.0) if pos else 0.0
+
+                # Nếu vị thế = 0 và không còn lệnh chờ nào -> Lệnh đã kết thúc (Cắn SL/TP hoặc bị hủy)
+                if position_amt == 0 and len(orders_for_symbol) == 0:
+                    self.log(f"[{trade.symbol}] Trade {trade.side} has been CLOSED/CANCELED.")
+                    await self._cancel_orders_for_position_side(symbol_raw, position_side, open_orders_cache=orders_for_symbol)
+                    await self._record_closed_trade_pnl(db, trade)
+                    continue
+
+                # Nếu vị thế = 0 nhưng vẫn CÒN lệnh chờ
+                elif position_amt == 0 and len(orders_for_symbol) > 0:
+                    if not is_entry_unfilled:
+                        # Đã vào lệnh xong, và giờ vị thế = 0 -> Đã cắn SL hoặc TP!
+                        self.log(f"[{trade.symbol}] Hit SL/TP! Canceling remaining leftover orders for {position_side}...")
+                        await self._cancel_orders_for_position_side(symbol_raw, position_side, open_orders_cache=orders_for_symbol)
+                        await self._record_closed_trade_pnl(db, trade)
+                        continue
+                    elif trade.symbol in ("XRP/USDT", "SOL/USDT"):
+                        # KHÔNG hủy theo thời gian: CHỈ hủy lệnh chờ LIMIT chưa khớp khi giá đã chạm vùng SL hoặc TP!
+                        inv_code, inv_detail = await self._check_unfilled_limit_invalidated(trade, mark_p_live, entry_limit_orders=entry_limit_orders)
+                        if inv_code in ("SL", "TP"):
+                            self.log(
+                                f"[{trade.symbol}] 🚫 Hủy lệnh chờ LIMIT {trade.side} @ {trade.entry_price:.4f} vì chưa khớp mà {inv_detail} -> dọn sạch LIMIT & SL/TP!",
+                                "WARNING",
+                            )
+                            await self._cancel_orders_for_position_side(symbol_raw, position_side, open_orders_cache=orders_for_symbol)
+                            trade.status = "CANCELED"
+                            trade.exit_time = datetime.now()
+                            trade.pnl = 0.0
+                            db.commit()
+                            await send_telegram_message(
+                                f"🚫 <b>{self._tag_prefix} [{trade.symbol}] TỰ HỦY LỆNH CHỜ LIMIT (CHẠM VÙNG {inv_code})</b>\n"
+                                f"<b>Side:</b> {trade.side} | <b>Giá chờ:</b> {trade.entry_price:.4f}\n"
+                                f"<b>Lý do:</b> Lệnh Limit chưa khớp nhưng {inv_detail}.\n"
+                                f"<i>Đã dọn sạch lệnh chờ Limit cùng SL/TP treo.</i>"
+                            )
+                            continue
+
+                # Nếu vị thế ĐANG MỞ (đã khớp 1 phần) nhưng vẫn còn phần dư lệnh chờ LIMIT và giá đã chạm vùng SL/TP -> chỉ hủy phần LIMIT dư (giữ nguyên vị thế & SL/TP!)
+                if abs(position_amt) > 0 and is_entry_unfilled and trade.symbol in ("XRP/USDT", "SOL/USDT"):
+                    inv_code, inv_detail = await self._check_unfilled_limit_invalidated(trade, mark_p_live, entry_limit_orders=entry_limit_orders)
+                    if inv_code in ("SL", "TP"):
+                        for lo in entry_limit_orders:
+                            try:
+                                await self.exchange.exchange.fapiPrivateDeleteOrder({
+                                    'symbol': symbol_raw,
+                                    'orderId': lo['orderId'],
+                                })
+                                self.log(f"[{trade.symbol}] 🚫 Đã hủy phần dư lệnh chờ LIMIT #{lo['orderId']} vì {inv_detail} (giữ nguyên vị thế & SL/TP).", "WARNING")
+                            except Exception as e_cl:
+                                self.log(f"[{trade.symbol}] Cảnh báo hủy phần dư LIMIT: {e_cl}", "WARNING")
+
+                # Nếu đang có vị thế XRP/USDT mở: Quản lý SL 2 nấc (Nấc 1: +6.0% -> SL +0.20% Hoà vốn | Nấc 2: Chạm TP1 +17.5% -> SL +15.0% để gồng 50% còn lại lên TP2 +33.5%)
+                if abs(position_amt) > 0 and trade.symbol == "XRP/USDT":
+                    try:
+                        pos_entry = float(pos.get('entryPrice') or 0.0) if pos else 0.0
+                        entry_p = pos_entry if pos_entry > 0 else float(trade.entry_price or 0.0)
+                        mark_p = float(pos.get('markPrice') or 0.0) if pos else 0.0
+                        cur_sl = float(trade.stop_loss or 0.0)
+                        cur_open_amt = abs(position_amt)
+                        init_size = float(trade.size or 0.0)
+
+                        if entry_p > 0:
+                            is_sl_stage2 = (cur_sl >= entry_p * 1.10) if trade.side == "LONG" else (0 < cur_sl <= entry_p * 0.90)
+                            is_sl_stage1 = (cur_sl >= entry_p) if trade.side == "LONG" else (0 < cur_sl <= entry_p)
+
+                            if not is_sl_stage2:
+                                entry_bar_open_ms = (int(trade.entry_time.timestamp() * 1000) // 300_000) * 300_000
+                                ohlcv_5m = await self.exchange.fetch_ohlcv("XRP/USDT", "5m", 1500)
+                                bars_since = [c for c in (ohlcv_5m or []) if int(c[0]) >= entry_bar_open_ms]
+
+                                if trade.side == "LONG":
+                                    cand_highs = [float(c[2]) for c in bars_since]
+                                    if mark_p > 0:
+                                        cand_highs.append(mark_p)
+                                    highest_p = max(cand_highs) if cand_highs else mark_p
+                                    max_fav_pct = (highest_p - entry_p) / entry_p * 100.0 if highest_p > 0 else 0.0
+                                    cur_fav_pct = (mark_p - entry_p) / entry_p * 100.0 if mark_p > 0 else 0.0
+                                else:
+                                    cand_lows = [float(c[3]) for c in bars_since if float(c[3]) > 0]
+                                    if mark_p > 0:
+                                        cand_lows.append(mark_p)
+                                    lowest_p = min(cand_lows) if cand_lows else mark_p
+                                    max_fav_pct = (entry_p - lowest_p) / entry_p * 100.0 if lowest_p > 0 else 0.0
+                                    cur_fav_pct = (entry_p - mark_p) / entry_p * 100.0 if mark_p > 0 else 0.0
+
+                                tp1_filled_by_size = (init_size > 0 and cur_open_amt <= init_size * 0.65)
+                                target_sl_pct = None
+                                stage_label = None
+
+                                if (max_fav_pct >= 17.5 or tp1_filled_by_size) and cur_fav_pct >= 10.40:
+                                    target_sl_pct = 15.0 if cur_fav_pct >= 15.25 else round(max(10.0, cur_fav_pct - 0.35), 2)
+                                    stage_label = "STAGE2_TP1_LOCK"
+                                elif (not is_sl_stage1) and max_fav_pct >= 6.0 and cur_fav_pct >= 0.40:
+                                    target_sl_pct = 0.20
+                                    stage_label = "STAGE1_BREAKEVEN"
+
+                                if target_sl_pct is not None:
+                                    await self.exchange.load_markets()
+                                    await self.exchange.ensure_hedge_mode_known()
+
+                                    raw_new_sl = (
+                                        entry_p * (1.0 + target_sl_pct / 100.0)
+                                        if trade.side == "LONG"
+                                        else entry_p * (1.0 - target_sl_pct / 100.0)
+                                    )
+                                    new_sl_price = float(self.exchange.exchange.price_to_precision("XRP/USDT", raw_new_sl))
+                                    close_amt = float(self.exchange.exchange.amount_to_precision("XRP/USDT", cur_open_amt))
+                                    close_side = 'sell' if trade.side == 'LONG' else 'buy'
+
+                                    sl_params = {'stopPrice': new_sl_price}
+                                    if self.exchange.is_hedge_mode:
+                                        sl_params['positionSide'] = position_side
+                                    else:
+                                        sl_params['reduceOnly'] = True
+
+                                    # Bước 1: Đặt lệnh STOP_MARKET mới TRƯỚC để không hở SL dù chỉ 1ms
+                                    new_sl_order = await self.exchange.exchange.create_order(
+                                        "XRP/USDT", "STOP_MARKET", close_side, close_amt, params=sl_params
+                                    )
+                                    new_algo_id = str(
+                                        new_sl_order.get('id')
+                                        or new_sl_order.get('info', {}).get('algoId')
+                                        or ''
+                                    ) if isinstance(new_sl_order, dict) else ''
+
+                                    # Bước 2: Xoá duy nhất lệnh STOP_MARKET cũ (giữ nguyên các lệnh TAKE_PROFIT_MARKET trên sàn)
+                                    try:
+                                        algo_orders = await self.exchange.exchange.fapiPrivateGetOpenAlgoOrders({'symbol': symbol_raw})
+                                        for ao in (algo_orders or []):
+                                            ao_id = str(ao.get('algoId', ''))
+                                            ao_type = ao.get('orderType', '')
+                                            ao_pos = ao.get('positionSide', 'BOTH')
+                                            ao_trig = float(ao.get('triggerPrice') or 0.0)
+                                            if ao_type == 'STOP_MARKET' and ao_pos in (position_side, 'BOTH'):
+                                                if (new_algo_id and ao_id != new_algo_id) or (not new_algo_id and abs(ao_trig - new_sl_price) > 1e-4):
+                                                    await self.exchange.exchange.fapiPrivateDeleteAlgoOrder({
+                                                        'symbol': symbol_raw,
+                                                        'algoId': ao['algoId']
+                                                    })
+                                    except Exception as e_ao:
+                                        self.log(f"[XRP/USDT] Cảnh báo khi dọn Algo SL cũ: {e_ao}", "WARNING")
+
+                                    try:
+                                        for o in orders_for_symbol:
+                                            if o.get('type') == 'STOP_MARKET' and o.get('positionSide', 'BOTH') in (position_side, 'BOTH'):
+                                                o_stop = float(o.get('stopPrice') or 0.0)
+                                                if abs(o_stop - new_sl_price) > 1e-4:
+                                                    await self.exchange.exchange.fapiPrivateDeleteOrder({
+                                                        'symbol': symbol_raw,
+                                                        'orderId': o['orderId']
+                                                    })
+                                    except Exception:
+                                        pass
+
+                                    # Bước 3: Cập nhật DB & báo Telegram
+                                    old_sl = cur_sl
+                                    trade.stop_loss = new_sl_price
+                                    if stage_label == "STAGE2_TP1_LOCK":
+                                        raw_tp2 = entry_p * (1.0 + 0.335) if trade.side == "LONG" else entry_p * (1.0 - 0.335)
+                                        tp2_p = float(self.exchange.exchange.price_to_precision("XRP/USDT", raw_tp2))
+                                        trade.take_profit = tp2_p
+                                        db.commit()
+                                        self.log(
+                                            f"[XRP/USDT] 🔥 Đã khớp TP1 (+17.5%) & Khóa lãi SL Nấc 2 (+{target_sl_pct:.2f}%): "
+                                            f"{old_sl:.4f} -> {new_sl_price:.4f} | Gồng {close_amt} XRP còn lại lên TP2 {tp2_p:.4f} (+33.5%)"
+                                        )
+                                        msg_s2 = (
+                                            f"🔥 <b>{self._tag_prefix} XRP ĐÃ CHỐT 50% (TP1 +17.5%) & KHOÁ LÃI NẤC 2</b>\n\n"
+                                            f"<b>Pair:</b> {trade.symbol} ({trade.side})\n"
+                                            f"<b>Entry:</b> {entry_p:.4f}\n"
+                                            f"<b>Đỉnh lãi đạt:</b> +{max_fav_pct:.2f}%\n"
+                                            f"<b>Khối lượng còn lại (50%):</b> {close_amt} XRP\n"
+                                            f"<b>SL cũ:</b> {old_sl:.4f}\n"
+                                            f"<b>SL mới (Khoá lãi cứng):</b> {new_sl_price:.4f} (+{target_sl_pct:.2f}%)\n"
+                                            f"<b>TP2 mục tiêu:</b> {tp2_p:.4f} (+33.5%)"
+                                        )
+                                        await send_telegram_message(msg_s2)
+                                    else:
+                                        raw_tp2 = entry_p * (1.0 + 0.335) if trade.side == "LONG" else entry_p * (1.0 - 0.335)
+                                        tp2_p = float(self.exchange.exchange.price_to_precision("XRP/USDT", raw_tp2))
+                                        db.commit()
+                                        self.log(
+                                            f"[XRP/USDT] 🛡️ Đã dời SL Nấc 1 về Hoà Vốn (+0.20%): {old_sl:.4f} -> {new_sl_price:.4f} "
+                                            f"(Đỉnh lãi đạt +{max_fav_pct:.2f}%, giữ nguyên TP1 {trade.take_profit:.4f} & TP2 {tp2_p:.4f})"
+                                        )
+                                        msg_s1 = (
+                                            f"🛡️ <b>{self._tag_prefix} XRP DỜI SL NẤC 1 VỀ HOÀ VỐN (+0.20%)</b>\n\n"
+                                            f"<b>Pair:</b> {trade.symbol} ({trade.side})\n"
+                                            f"<b>Entry:</b> {entry_p:.4f}\n"
+                                            f"<b>Đỉnh lãi đạt:</b> +{max_fav_pct:.2f}% (Mốc kích hoạt: +6.0%)\n"
+                                            f"<b>SL cũ:</b> {old_sl:.4f} (-0.55%)\n"
+                                            f"<b>SL mới (Hoà vốn + phí):</b> {new_sl_price:.4f} (+0.20%)\n"
+                                            f"<b>TP1 (50%):</b> {trade.take_profit:.4f} (+17.5%)\n"
+                                            f"<b>TP2 (50%):</b> {tp2_p:.4f} (+33.5%)"
+                                        )
+                                        await send_telegram_message(msg_s1)
+                    except Exception as e_be:
+                        self.log(f"[XRP/USDT] Lỗi khi kiểm tra/dời SL 2 nấc: {e_be}", "ERROR")
+
+                # Nếu đang có vị thế SOL/USDT mở: Kéo "SL Phòng Hộ Sập VPS" ở khoảng cách siêu rộng +15% ngoài đường Supertrend 4H đã đóng
+                elif abs(position_amt) > 0 and trade.symbol == "SOL/USDT":
+                    now_sec = int(_time_mod.time())
+                    if now_sec - self.last_sol_shield_check_ts >= 600:
+                        self.last_sol_shield_check_ts = now_sec
+                        try:
+                            from engine.strategies.sol_supertrend import check_sol_signal
+                            sol_4h_raw = await self.exchange.fetch_ohlcv("SOL/USDT", "4h", 500, fresh=True)
+                            if sol_4h_raw and len(sol_4h_raw) >= 55:
+                                sol_4h_df = pd.DataFrame(sol_4h_raw, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+                                sol_4h_df = sol_4h_df.drop_duplicates(subset=['timestamp']).sort_values('timestamp').reset_index(drop=True)
+                                _, det_4h = check_sol_signal(sol_4h_df, return_details=True)
+                                st_trend = det_4h.get('trend')
+                                st_sl = float(det_4h.get('sl') or 0.0)
+
+                                if st_trend == trade.side and st_sl > 0:
+                                    SOL_SHIELD_BUFFER_PCT = 15.0
+                                    raw_shield_sl = (
+                                        st_sl * (1.0 - SOL_SHIELD_BUFFER_PCT / 100.0)
+                                        if trade.side == "LONG"
+                                        else st_sl * (1.0 + SOL_SHIELD_BUFFER_PCT / 100.0)
+                                    )
+
+                                    await self.exchange.load_markets()
+                                    await self.exchange.ensure_hedge_mode_known()
+
+                                    new_sl_price = float(self.exchange.exchange.price_to_precision("SOL/USDT", raw_shield_sl))
+                                    close_amt = float(self.exchange.exchange.amount_to_precision("SOL/USDT", abs(position_amt)))
+                                    pos_entry = float(pos.get('entryPrice') or 0.0) if pos else 0.0
+                                    entry_p = pos_entry if pos_entry > 0 else float(trade.entry_price or 0.0)
+                                    mark_p = float(pos.get('markPrice') or 0.0) if pos else 0.0
+
+                                    # Đọc trực tiếp lệnh STOP_MARKET đang nằm thật trên sàn Binance
+                                    live_sl_prices = []
+                                    try:
+                                        algo_before = await self.exchange.exchange.fapiPrivateGetOpenAlgoOrders({'symbol': symbol_raw})
+                                        for ao in (algo_before or []):
+                                            if ao.get('orderType') == 'STOP_MARKET' and ao.get('positionSide', 'BOTH') in (position_side, 'BOTH'):
+                                                trig = float(ao.get('triggerPrice') or 0.0)
+                                                if trig > 0:
+                                                    live_sl_prices.append(trig)
+                                    except Exception:
+                                        pass
+                                    for o in orders_for_symbol:
+                                        if o.get('type') == 'STOP_MARKET' and o.get('positionSide', 'BOTH') in (position_side, 'BOTH'):
+                                            sp = float(o.get('stopPrice') or 0.0)
+                                            if sp > 0:
+                                                live_sl_prices.append(sp)
+
+                                    if live_sl_prices:
+                                        cur_exchange_sl = max(live_sl_prices) if trade.side == "LONG" else min(live_sl_prices)
+                                    else:
+                                        cur_exchange_sl = float(trade.stop_loss) if trade.stop_loss else None
+
+                                    if trade.side == "LONG":
+                                        should_update = (cur_exchange_sl is None) or (new_sl_price >= cur_exchange_sl + 0.05)
+                                        safe_vs_mark = (mark_p > 0 and new_sl_price <= mark_p * 0.98)
+                                    else:
+                                        should_update = (cur_exchange_sl is None) or (new_sl_price <= cur_exchange_sl - 0.05)
+                                        safe_vs_mark = (mark_p > 0 and new_sl_price >= mark_p * 1.02)
+
+                                    if should_update and safe_vs_mark and close_amt > 0:
+                                        close_side = 'sell' if trade.side == 'LONG' else 'buy'
+                                        sl_params = {'stopPrice': new_sl_price}
+                                        if self.exchange.is_hedge_mode:
+                                            sl_params['positionSide'] = position_side
+                                        else:
+                                            sl_params['reduceOnly'] = True
+
+                                        # Bước 1: Đặt lệnh STOP_MARKET mới TRƯỚC (Không hở bảo vệ dù chỉ 1ms)
+                                        new_sl_order = await self.exchange.exchange.create_order(
+                                            "SOL/USDT", "STOP_MARKET", close_side, close_amt, params=sl_params
+                                        )
+                                        new_algo_id = str(
+                                            new_sl_order.get('id')
+                                            or new_sl_order.get('info', {}).get('algoId')
+                                            or ''
+                                        ) if isinstance(new_sl_order, dict) else ''
+
+                                        # Bước 2: Xác nhận lệnh mới ĐÃ CÓ MẶT trên sàn rồi mới xoá lệnh STOP_MARKET cũ
+                                        algo_after = await self.exchange.exchange.fapiPrivateGetOpenAlgoOrders({'symbol': symbol_raw})
+                                        confirmed_new = any(
+                                            ao.get('orderType') == 'STOP_MARKET'
+                                            and ao.get('positionSide', 'BOTH') in (position_side, 'BOTH')
+                                            and ((new_algo_id and str(ao.get('algoId', '')) == new_algo_id) or abs(float(ao.get('triggerPrice') or 0.0) - new_sl_price) < 0.02)
+                                            for ao in (algo_after or [])
+                                        )
+                                        if confirmed_new:
+                                            for ao in (algo_after or []):
+                                                ao_id = str(ao.get('algoId', ''))
+                                                ao_type = ao.get('orderType', '')
+                                                ao_pos = ao.get('positionSide', 'BOTH')
+                                                ao_trig = float(ao.get('triggerPrice') or 0.0)
+                                                if ao_type == 'STOP_MARKET' and ao_pos in (position_side, 'BOTH'):
+                                                    if (new_algo_id and ao_id != new_algo_id) or (not new_algo_id and abs(ao_trig - new_sl_price) > 0.02):
+                                                        await self.exchange.exchange.fapiPrivateDeleteAlgoOrder({
+                                                            'symbol': symbol_raw,
+                                                            'algoId': ao['algoId']
+                                                        })
+                                            for o in orders_for_symbol:
+                                                if o.get('type') == 'STOP_MARKET' and o.get('positionSide', 'BOTH') in (position_side, 'BOTH'):
+                                                    o_stop = float(o.get('stopPrice') or 0.0)
+                                                    if abs(o_stop - new_sl_price) > 0.02:
+                                                        await self.exchange.exchange.fapiPrivateDeleteOrder({
+                                                            'symbol': symbol_raw,
+                                                            'orderId': o['orderId']
+                                                        })
+
+                                        old_sl_disp = f"${cur_exchange_sl:.2f}" if cur_exchange_sl else "N/A"
+                                        trade.stop_loss = new_sl_price
+                                        db.commit()
+
+                                        locked_pnl = (
+                                            close_amt * (new_sl_price - entry_p)
+                                            if trade.side == "LONG"
+                                            else close_amt * (entry_p - new_sl_price)
+                                        )
+                                        self.log(
+                                            f"[SOL/USDT] 🛡️ Đã kéo SL Phòng Hộ Sập VPS (+15% Supertrend ${st_sl:.2f}): "
+                                            f"{old_sl_disp} -> ${new_sl_price:.2f} | Bảo hiểm cứng: {locked_pnl:+.2f} USDT"
+                                        )
+                                        msg_sol_shield = (
+                                            f"🛡️ <b>{self._tag_prefix} SOL KÉO SL PHÒNG HỘ SẬP VPS (+15% ĐỆM)</b>\n\n"
+                                            f"<b>Pair:</b> {trade.symbol} ({trade.side})\n"
+                                            f"<b>Entry:</b> ${entry_p:.2f} | <b>Giá hiện tại:</b> ${mark_p:.2f}\n"
+                                            f"<b>Đường Supertrend 4H:</b> ${st_sl:.2f} <i>(chốt chính khi đóng nến 4H vượt mốc này)</i>\n"
+                                            f"<b>SL cứng cũ trên sàn:</b> {old_sl_disp}\n"
+                                            f"<b>SL phòng hộ mới (+15%):</b> <b>${new_sl_price:.2f}</b>\n"
+                                            f"<b>Lãi bảo hiểm tối thiểu trên sàn:</b> <b>{locked_pnl:+.2f} USDT</b>"
+                                        )
+                                        await send_telegram_message(msg_sol_shield)
+                        except Exception as e_sol_sl:
+                            self.log(f"[SOL/USDT] Cảnh báo khi kiểm tra/dời SL phòng hộ +15%: {e_sol_sl}", "WARNING")
+
+            # Tuần tra an toàn 60s (phát hiện vị thế mồ côi, dọn SL/TP thừa, tự khôi phục SL/TP bị thiếu)
+            try:
+                await self._run_safety_watchdog(db, open_trades, positions, open_orders)
+            except Exception as e_wd:
+                self.log(f"[{self._own_symbol()}] Cảnh báo Watchdog: {e_wd}", "WARNING")
+
+            db.commit()
+        finally:
+            db.close()
+
+    async def _fetch_verified_closed_df(
+        self,
+        symbol: str,
+        interval: str,
+        limit: int,
+        expected_open_ms: int = None,
+        min_rows: int = 50,
+        max_attempts: int = 10,
+    ):
+        import time as _time
+        interval_map = {'1m': 60_000, '3m': 180_000, '5m': 300_000, '15m': 900_000, '1h': 3_600_000, '4h': 14_400_000}
+        interval_ms = interval_map.get(interval, 300_000)
+        if expected_open_ms is None:
+            now_ms = int(_time.time() * 1000)
+            expected_open_ms = ((now_ms // interval_ms) - 1) * interval_ms
+
+        last_err = None
+        last_seen_ts = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                raw = await self.exchange.fetch_ohlcv(symbol, interval, limit, fresh=True)
+                if raw and len(raw) >= 2:
+                    df = pd.DataFrame(raw, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+                    df = df.drop_duplicates(subset=['timestamp']).sort_values('timestamp').reset_index(drop=True)
+                    latest_ts = int(df["timestamp"].iloc[-1])
+                    last_seen_ts = latest_ts
+
+                    # Điều kiện bắt buộc chống trễ CDN: Sàn phải ĐÃ MỞ cây nến kế tiếp (>= expected_open_ms + interval_ms)
+                    # thì cây nến expected_open_ms mới chắc chắn 100% đã đóng cửa hoàn tất.
+                    if latest_ts >= expected_open_ms + interval_ms:
+                        closed_part = df[df["timestamp"] <= expected_open_ms]
+                        next_part = df[df["timestamp"] > expected_open_ms].iloc[:1]
+                        if (
+                            len(closed_part) > 0
+                            and int(closed_part["timestamp"].iloc[-1]) == expected_open_ms
+                            and len(next_part) == 1
+                        ):
+                            aligned = pd.concat([closed_part, next_part], ignore_index=True)
+                            if len(aligned) >= min_rows:
+                                return aligned
+            except Exception as e_fetch:
+                last_err = e_fetch
+
+            if attempt < max_attempts:
+                await asyncio.sleep(1.0)
+
+        self.log(
+            f"[{symbol} {interval}] Chưa xác nhận được nến đóng chuẩn {expected_open_ms} sau {max_attempts} lần thử "
+            f"(latest_ts={last_seen_ts}, err={last_err}). Sẽ thử lại ở nhịp kế tiếp.",
+            "WARNING",
+        )
+        return None
+
+    async def _fetch_verified_htf_closed_df(self, symbol: str, interval: str, limit: int, ref_close_ms: int, min_rows: int = 20):
+        interval_ms = 3_600_000 if interval == '1h' else 14_400_000
+        need_roll_at_boundary = (ref_close_ms % interval_ms == 0)
+        for attempt in range(3):
+            data = await self.exchange.fetch_ohlcv(symbol, interval, limit, fresh=True)
+            if data and len(data) >= min_rows + 2:
+                df = pd.DataFrame(data, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+                df = df.drop_duplicates(subset=['timestamp']).sort_values('timestamp').reset_index(drop=True)
+                latest_ts = int(df["timestamp"].iloc[-1])
+                if need_roll_at_boundary and latest_ts < ref_close_ms and attempt < 2:
+                    await asyncio.sleep(0.8)
+                    continue
+                # Chỉ lấy các cây nến 1H đã đóng hoàn toàn (timestamp + 1h <= ref_close_ms VÀ không phải cây đang chạy iloc[-1])
+                closed = df[(df["timestamp"] + interval_ms <= ref_close_ms + 1000) & (df["timestamp"] < latest_ts)]
+                if len(closed) >= min_rows:
+                    return closed
+            if attempt < 2:
+                await asyncio.sleep(0.8)
+        return None
+
+    async def on_candle_closed(self, bot_mode="XRP", expected_open_ms: int = None) -> bool:
+        try:
+            await self.manage_open_trades()
+        except Exception as e_mng:
+            self.log(f"[{bot_mode}] Cảnh báo lỗi phụ trong manage_open_trades: {e_mng}", "WARNING")
 
         try:
             db = SessionLocal()
@@ -396,45 +1452,225 @@ class TradingEngine:
 
             if bot_mode == "XRP":
                 from engine.strategies.xrp_nada_final import check_xrp_signal
-                xrp_data = await self.exchange.fetch_ohlcv("XRP/USDT", '5m', 1500)
-                xrp_df = pd.DataFrame(xrp_data, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+                xrp_df = await self._fetch_verified_closed_df(
+                    "XRP/USDT", '5m', 1500, expected_open_ms=expected_open_ms, min_rows=1000, max_attempts=10
+                )
+                if xrp_df is None:
+                    return False
+
+                last_time = int(xrp_df["timestamp"].iloc[-2])
+                if self.last_evaluated_candle_ms.get("XRP") == last_time:
+                    return True
+
+                self.log(f"Candle closed event received for {bot_mode}! Processing signals...")
                 signal, det = check_xrp_signal(xrp_df, return_details=True)
-                last_time = xrp_df["timestamp"].iloc[-2]
                 
-                # Chi tiết tính toán thực tế cho nến vừa đóng
+                # Bộ 3 lọc bảo vệ vốn:
+                # 1. Ngược hướng SOL 1H EMA(20) (lấy 200 nến 1H): LONG cần SOL < EMA20, SHORT cần SOL >= EMA20
+                # 2. Ngược hướng XRP 1H EMA(100) (lấy 600 nến 1H): LONG cần XRP < EMA100, SHORT cần XRP >= EMA100
+                # 3. Chống bão giật râu: Biên độ 14 nến 5m của XRP (ATR14 %) <= 1.00%
+                xrp_close_ms = int(last_time) + 300_000
+                sol_1h_status_str = "N/A"
+                sol_1h_allow_long = True
+                sol_1h_allow_short = True
+                sol_c1h = 0.0
+                sol_ema20_1h = 0.0
+                try:
+                    sol_1h_closed = await self._fetch_verified_htf_closed_df("SOL/USDT", '1h', 200, xrp_close_ms, min_rows=20)
+                    if sol_1h_closed is not None and len(sol_1h_closed) >= 20:
+                        sol_c1h = float(sol_1h_closed["close"].iloc[-1])
+                        sol_ema20_1h = float(sol_1h_closed["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+                        sol_1h_allow_long = sol_c1h < sol_ema20_1h
+                        sol_1h_allow_short = sol_c1h >= sol_ema20_1h
+                        rel_sym = "<" if sol_c1h < sol_ema20_1h else ">="
+                        sol_1h_status_str = f"{sol_c1h:.2f}{rel_sym}EMA20({sol_ema20_1h:.2f})"
+                except Exception as e_sol:
+                    self.log(f"[XRP 5m] Cảnh báo không lấy được nến SOL 1H cho bộ lọc EMA20: {e_sol}", "WARNING")
+
+                xrp_1h_status_str = "N/A"
+                xrp_1h_allow_long = True
+                xrp_1h_allow_short = True
+                xrp_c1h = 0.0
+                xrp_ema100_1h = 0.0
+                try:
+                    xrp_1h_closed = await self._fetch_verified_htf_closed_df("XRP/USDT", '1h', 600, xrp_close_ms, min_rows=100)
+                    if xrp_1h_closed is not None and len(xrp_1h_closed) >= 100:
+                        xrp_c1h = float(xrp_1h_closed["close"].iloc[-1])
+                        xrp_ema100_1h = float(xrp_1h_closed["close"].ewm(span=100, adjust=False).mean().iloc[-1])
+                        xrp_1h_allow_long = xrp_c1h < xrp_ema100_1h
+                        xrp_1h_allow_short = xrp_c1h >= xrp_ema100_1h
+                        rel_x = "<" if xrp_c1h < xrp_ema100_1h else ">="
+                        xrp_1h_status_str = f"{xrp_c1h:.4f}{rel_x}EMA100({xrp_ema100_1h:.4f})"
+                except Exception as e_x1h:
+                    self.log(f"[XRP 5m] Cảnh báo không lấy được nến XRP 1H cho bộ lọc EMA100: {e_x1h}", "WARNING")
+
+                xrp_atr14_pct = 0.0
+                xrp_atr_allow = True
+                try:
+                    rng_pct_s = (xrp_df["high"] - xrp_df["low"]) / xrp_df["close"] * 100.0
+                    xrp_atr14_pct = float(rng_pct_s.rolling(14).mean().iloc[-2])
+                    xrp_atr_allow = xrp_atr14_pct <= 1.00
+                except Exception as e_atr:
+                    self.log(f"[XRP 5m] Cảnh báo lỗi tính ATR14 5m: {e_atr}", "WARNING")
+
+                # Chi tiết tính toán thực tế cho nến vừa đóng (kèm mốc giờ nến UTC để đối soát 0% sót nến)
+                bar_utc = datetime.fromtimestamp(last_time / 1000, tz=timezone.utc).strftime("%H:%M")
                 c_p = det.get('close', 0.0)
                 low_b = det.get('lower', 0.0)
                 rsi_v = det.get('rsi', 0.0)
                 vr = det.get('vol_ratio', 0.0)
                 diff_pct = ((c_p - low_b) / c_p * 100) if c_p > 0 else 0.0
-                self.log(f"[XRP 5m] Close: {c_p:.4f} | Dải dưới NW: {low_b:.4f} (cách {diff_pct:+.2f}%) | RSI: {rsi_v:.1f} (cần <20) | Vol: {vr:.2f}x | Tín hiệu: {signal}")
+                self.log(
+                    f"[XRP 5m] Close: {c_p:.4f} | Dải dưới NW: {low_b:.4f} ({diff_pct:+.2f}%) | "
+                    f"RSI: {rsi_v:.1f} | Vol: {vr:.2f}x | ATR14: {xrp_atr14_pct:.2f}% (<=1%) | "
+                    f"SOL1H: {sol_1h_status_str} | XRP1H: {xrp_1h_status_str} | Tín hiệu: {signal} [Bar {bar_utc} UTC]"
+                )
+                self.last_evaluated_candle_ms["XRP"] = last_time
                 
                 if signal in ["LONG", "SHORT"] and self.last_trade_time.get("XRP") != last_time:
                     self.last_trade_time["XRP"] = last_time
-                    if self.is_running:
-                        await self.execute_trade("XRP/USDT", "XRP", configured_risk, xrp_df, 1.0, side=signal)
+                    db_chk = SessionLocal()
+                    open_xrp_trade = db_chk.query(Trade).filter(
+                        Trade.account_id == self.account_id,
+                        Trade.symbol == "XRP/USDT",
+                        Trade.status == "OPEN",
+                    ).first()
+                    acc2_on = bool(getattr(db_chk.query(Settings).first(), "account2_enabled", True))
+                    db_chk.close()
+
+                    reasons_blocked = []
+                    if signal == "LONG" and not sol_1h_allow_long:
+                        reasons_blocked.append(f"SOL 1H (${sol_c1h:.2f}) >= EMA20 (${sol_ema20_1h:.2f})")
+                    elif signal == "SHORT" and not sol_1h_allow_short:
+                        reasons_blocked.append(f"SOL 1H (${sol_c1h:.2f}) < EMA20 (${sol_ema20_1h:.2f})")
+                    if signal == "LONG" and not xrp_1h_allow_long:
+                        reasons_blocked.append(f"XRP 1H (${xrp_c1h:.4f}) >= EMA100 (${xrp_ema100_1h:.4f})")
+                    elif signal == "SHORT" and not xrp_1h_allow_short:
+                        reasons_blocked.append(f"XRP 1H (${xrp_c1h:.4f}) < EMA100 (${xrp_ema100_1h:.4f})")
+                    if not xrp_atr_allow:
+                        reasons_blocked.append(f"Bão giá XRP 5m ATR14 = {xrp_atr14_pct:.2f}% > 1.00%")
+
+                    if reasons_blocked:
+                        filter_msg = (
+                            f"🛡️ [BỘ 3 LỌC BẢO VỆ VỐN] Đã chặn lệnh {signal} XRP/USDT tránh bẫy SL! "
+                            f"Lý do: {'; '.join(reasons_blocked)}."
+                        )
+                        self.log(filter_msg, "WARNING")
+                        await send_telegram_message(filter_msg)
+                    else:
+                        exec_tasks = []
+                        if open_xrp_trade:
+                            self.log(
+                                f"[XRP 5m] Giữ nguyên lệnh {open_xrp_trade.side} XRP đang mở (Entry: {open_xrp_trade.entry_price:.4f}, TP: {open_xrp_trade.take_profit:.4f}), bỏ qua tín hiệu {signal} chồng lệnh.",
+                                "INFO"
+                            )
+                        elif self.is_running:
+                            exec_tasks.append(
+                                self.execute_trade("XRP/USDT", "XRP", configured_risk, xrp_df, 1.0, side=signal)
+                            )
+                        # Fan-out song song sang Nick 2 (độc lập với trạng thái đang mở của Nick 1!)
+                        if (
+                            self.account_id == 1
+                            and self.mirror_trader is not None
+                            and acc2_on
+                            and self.mirror_trader.is_running
+                            and self.mirror_trader.exchange.api_key
+                            and self.mirror_trader.exchange.secret_key
+                        ):
+                            exec_tasks.append(
+                                self.mirror_trader.execute_trade("XRP/USDT", "XRP", configured_risk, xrp_df, 1.0, side=signal)
+                            )
+                        if exec_tasks:
+                            res_list = await asyncio.gather(*exec_tasks, return_exceptions=True)
+                            for r_err in res_list:
+                                if isinstance(r_err, Exception):
+                                    self.log(f"[XRP 5m] Lỗi cô lập trong luồng thực thi song song: {r_err}", "ERROR")
+                return True
                         
             elif bot_mode == "SOL":
                 from engine.strategies.sol_supertrend import check_sol_signal
-                sol_data = await self.exchange.fetch_ohlcv("SOL/USDT", '4h', 250)
-                sol_df = pd.DataFrame(sol_data, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+                sol_df = await self._fetch_verified_closed_df(
+                    "SOL/USDT", '4h', 500, expected_open_ms=expected_open_ms, min_rows=50, max_attempts=12
+                )
+                if sol_df is None:
+                    return False
+
+                last_time = int(sol_df["timestamp"].iloc[-2])
+                if self.last_evaluated_candle_ms.get("SOL") == last_time:
+                    return True
+
+                self.log(f"Candle closed event received for {bot_mode}! Processing signals...")
                 signal, det = check_sol_signal(sol_df, return_details=True)
-                last_time = sol_df["timestamp"].iloc[-2]
                 
+                bar_utc = datetime.fromtimestamp(last_time / 1000, tz=timezone.utc).strftime("%d/%m %H:%M")
                 c_p = det.get('close', 0.0)
                 trend_cur = det.get('trend', 'UNKNOWN')
                 sl_p = det.get('sl', 0.0)
-                self.log(f"[SOL 4h] Close: {c_p:.2f} | Supertrend: {trend_cur} (SL: {sl_p:.2f}) | Tín hiệu đảo chiều: {signal}")
+                self.log(f"[SOL 4h] Close: {c_p:.2f} | Supertrend: {trend_cur} (SL: {sl_p:.2f}) | Tín hiệu đảo chiều: {signal} [Bar {bar_utc} UTC]")
+                self.last_evaluated_candle_ms["SOL"] = last_time
                 
                 if signal in ["LONG", "SHORT"] and self.last_trade_time.get("SOL") != last_time:
                     self.last_trade_time["SOL"] = last_time
+                    db_s2 = SessionLocal()
+                    acc2_on = bool(getattr(db_s2.query(Settings).first(), "account2_enabled", True))
+                    db_s2.close()
+                    sol_tasks = []
                     if self.is_running:
-                        self.log(f"SOL Supertrend flipped to {signal}! Closing existing positions and opening new...")
-                        await self.exchange.close_position("SOL/USDT")
-                        await self.execute_trade("SOL/USDT", "SOL", configured_risk, sol_df, 1.0, side=signal)
+                        self.log(f"SOL Supertrend flipped to {signal}! Atomically closing existing position and opening new...")
+                        self.last_sol_shield_check_ts = 0
+                        sol_tasks.append(
+                            self.execute_trade(
+                                "SOL/USDT", "SOL", configured_risk, sol_df, 1.0,
+                                side=signal, skip_pre_close=False,
+                                pre_close_reason=f"Đảo chiều Supertrend 4H sang {signal}",
+                            )
+                        )
+                    if (
+                        self.account_id == 1
+                        and self.mirror_trader is not None
+                        and acc2_on
+                        and self.mirror_trader.is_running
+                        and self.mirror_trader.exchange.api_key
+                        and self.mirror_trader.exchange.secret_key
+                    ):
+                        self.mirror_trader.last_sol_shield_check_ts = 0
+                        sol_tasks.append(
+                            self.mirror_trader.execute_trade(
+                                "SOL/USDT", "SOL", configured_risk, sol_df, 1.0,
+                                side=signal, skip_pre_close=False,
+                                pre_close_reason=f"Đảo chiều Supertrend 4H sang {signal}",
+                            )
+                        )
+                    if sol_tasks:
+                        res_sol = await asyncio.gather(*sol_tasks, return_exceptions=True)
+                        for r_err in res_sol:
+                            if isinstance(r_err, Exception):
+                                self.log(f"[SOL 4h] Lỗi cô lập trong luồng đảo chiều song song: {r_err}", "ERROR")
+                else:
+                    # Nếu xu hướng vẫn giữ nguyên, kích hoạt kiểm tra kéo SL phòng hộ +15% ngay khi đóng nến 4H cho cả 2 nick
+                    self.last_sol_shield_check_ts = 0
+                    try:
+                        await self.manage_open_trades()
+                    except Exception as e_s4:
+                        self.log(f"[SOL 4h] Cảnh báo phụ khi đồng bộ SL phòng hộ sau đóng nến: {e_s4}", "WARNING")
+                    if (
+                        self.account_id == 1
+                        and self.mirror_trader is not None
+                        and self.mirror_trader.exchange.api_key
+                        and self.mirror_trader.exchange.secret_key
+                    ):
+                        self.mirror_trader.last_sol_shield_check_ts = 0
+                        try:
+                            await self.mirror_trader.manage_open_trades()
+                        except Exception as e_s4_2:
+                            self.log(f"[SOL 4h] [NICK 2] Cảnh báo phụ khi đồng bộ SL phòng hộ: {e_s4_2}", "WARNING")
+                return True
+
+            return True
                         
         except Exception as e:
             self.log(f"Error in engine loop: {e}", "ERROR")
+            return False
 
     def stop(self):
         self.is_running = False

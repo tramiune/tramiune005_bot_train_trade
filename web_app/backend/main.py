@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from database import engine, Base, get_db
 from models import Trade, SystemLog, BotConfig, Settings, VirtualWallet
-from engine.trader import TradingEngine
+from engine.trader import TradingEngine, ensure_webapp_schema_migrations
 from contextlib import asynccontextmanager
 from fetch_more import fetch_lots_of_klines
 from kline_cache import prefetch_klines, KLINES_CACHE
@@ -16,11 +16,23 @@ from datetime import datetime
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 
-from ws_engine import trader_instance, binance_ws_loop
+from ws_engine import trader_instance, mirror_trader, binance_ws_loop
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    ensure_webapp_schema_migrations(engine)
+    # Restore Nick 2 enabled state from DB
+    from database import SessionLocal
+    db_init = SessionLocal()
+    try:
+        st_init = db_init.query(Settings).first()
+        acc2_on = bool(getattr(st_init, "account2_enabled", True)) if st_init else True
+        mirror_trader.is_running = acc2_on and bool(mirror_trader.exchange.api_key and mirror_trader.exchange.secret_key)
+        if mirror_trader.is_running:
+            mirror_trader.log(f"Sẵn sàng Mirror {mirror_trader.account_label} cho {mirror_trader._own_symbol()}.")
+    finally:
+        db_init.close()
     import asyncio
     
     asyncio.create_task(trader_instance.start())
@@ -29,6 +41,7 @@ async def lifespan(app: FastAPI):
     yield
     trader_instance.stop()
     await trader_instance.exchange.close()
+    await mirror_trader.exchange.close()
 
 app = FastAPI(lifespan=lifespan)
 
@@ -56,14 +69,16 @@ def get_settings(db: Session = Depends(get_db)):
 
 @app.post("/api/settings")
 def update_settings(data: SettingsUpdate, db: Session = Depends(get_db)):
+    if data.risk_pct < 0.5 or data.risk_pct > 25.0:
+        return {"status": "error", "message": "Risk/lệnh phải nằm trong khoảng an toàn 0.5% - 25.0%!"}
     settings = db.query(Settings).first()
     if not settings:
-        settings = Settings(risk_pct=data.risk_pct)
+        settings = Settings(risk_pct=round(float(data.risk_pct), 2))
         db.add(settings)
     else:
-        settings.risk_pct = data.risk_pct
+        settings.risk_pct = round(float(data.risk_pct), 2)
     db.commit()
-    return {"status": "ok"}
+    return {"status": "ok", "risk_pct": settings.risk_pct}
 
 @app.get("/api/status")
 def get_status():
@@ -100,40 +115,23 @@ async def test_order(req: Optional[TestOrderRequest] = None):
 
 @app.post("/api/cancel_orders")
 async def cancel_orders():
-    from engine.exchange import BinanceFutures
     import os
-    exchange = BinanceFutures()
-    try:
-        bot_mode = os.getenv("BOT_MODE", "XRP")
-        symbol = "XRP/USDT" if bot_mode == "XRP" else "SOL/USDT"
-        symbol_raw = symbol.replace('/', '')
-        
-        # 1. Close open position & cancel all resting orders
-        await exchange.close_position(symbol)
-        
-        # 2. Also ensure all algo orders are cancelled
+    bot_mode = os.getenv("BOT_MODE", "XRP")
+    symbol = "XRP/USDT" if bot_mode == "XRP" else "SOL/USDT"
+    symbol_raw = symbol.replace('/', '')
+    async with trader_instance._trade_lock:
         try:
-            await exchange.exchange.fapiPrivateDeleteAlgoOpenOrders({'symbol': symbol_raw})
-        except Exception:
-            pass
-            
-        # 3. Mark DB trades as CLOSED
-        from database import SessionLocal
-        from models import Trade
-        from datetime import datetime
-        db = SessionLocal()
-        open_trades = db.query(Trade).filter(Trade.symbol == symbol, Trade.status == "OPEN").all()
-        for t in open_trades:
-            t.status = "CLOSED"
-            t.exit_time = datetime.now()
-        db.commit()
-        db.close()
-        
-        return {"status": "ok", "message": f"Đã đóng vị thế và hủy toàn bộ lệnh {symbol} trên Binance!"}
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
-    finally:
-        await exchange.close()
+            # 1. Close open position & cancel all resting orders strictly for this bot's symbol
+            await trader_instance.exchange.close_position(symbol)
+            try:
+                await trader_instance.exchange.exchange.fapiPrivateDeleteAlgoOpenOrders({'symbol': symbol_raw})
+            except Exception:
+                pass
+            # 2. Finalize DB trades with exact Binance PnL/fees/funding
+            await trader_instance._finalize_closed_trades_in_db(symbol, reason_note="Đóng thủ công trên Web UI")
+            return {"status": "ok", "message": f"Đã đóng vị thế và hủy toàn bộ lệnh {symbol} trên Binance!"}
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
 
 def get_or_create_wallet(strategy: str, db: Session) -> VirtualWallet:
     wallet = db.query(VirtualWallet).filter_by(strategy=strategy).first()
@@ -198,6 +196,8 @@ async def get_wallets(db: Session = Depends(get_db)):
 
 @app.post("/api/wallets/allocation")
 def update_allocation(data: AllocationUpdate, db: Session = Depends(get_db)):
+    if not (1.0 <= data.xrp_pct <= 100.0 and 1.0 <= data.sol_pct <= 100.0):
+        return {"status": "error", "message": "Tỷ lệ phân bổ ví phải trong khoảng 1% - 100%!"}
     w_xrp = get_or_create_wallet("XRP", db)
     w_sol = get_or_create_wallet("SOL", db)
     w_xrp.allocation_pct = data.xrp_pct
@@ -227,7 +227,7 @@ async def get_balance(db: Session = Depends(get_db)):
         bot_mode = os.getenv("BOT_MODE", "XRP")
         wallet = get_or_create_wallet(bot_mode, db)
         
-        virtual_balance = max(0.0, (usdt_free * (wallet.allocation_pct / 100.0)) + wallet.realized_pnl)
+        virtual_balance = max(0.0, usdt_total * (wallet.allocation_pct / 100.0))
         
         return {
             "balance": round(virtual_balance, 2),
@@ -251,8 +251,131 @@ def get_telegram_status():
     return {"ready": ready}
 
 @app.get("/api/trades")
-def get_trades(db: Session = Depends(get_db)):
-    return db.query(Trade).order_by(Trade.entry_time.desc()).all()
+def get_trades(account_id: int = 1, db: Session = Depends(get_db)):
+    return db.query(Trade).filter(Trade.account_id == account_id).order_by(Trade.entry_time.desc()).all()
+
+
+class Account2ToggleRequest(BaseModel):
+    enabled: bool
+
+
+@app.get("/api/account2/status")
+async def get_account2_status(db: Session = Depends(get_db)):
+    import os
+    bot_mode = os.getenv("BOT_MODE", "XRP")
+    symbol = "XRP/USDT" if bot_mode == "XRP" else "SOL/USDT"
+    configured = bool(mirror_trader.exchange.api_key and mirror_trader.exchange.secret_key)
+    st = db.query(Settings).first()
+    enabled = bool(getattr(st, "account2_enabled", True)) and configured if st else configured
+    risk_pct = float(st.risk_pct) if st and st.risk_pct is not None else 10.0
+    wallet = get_or_create_wallet(bot_mode, db)
+    alloc_pct = float(wallet.allocation_pct)
+
+    total_bal, free_bal = (0.0, 0.0)
+    live_pos = None
+    if configured:
+        try:
+            total_bal, free_bal = await mirror_trader.exchange.get_balance_details("USDT")
+        except Exception:
+            pass
+        try:
+            live_pos = await mirror_trader.exchange.get_symbol_position(symbol)
+        except Exception:
+            pass
+
+    eff_cap = round(total_bal * (alloc_pct / 100.0), 2)
+    risk_usd = round(eff_cap * (risk_pct / 100.0), 2)
+    sl_est = 0.0055 if bot_mode == "XRP" else 0.12
+    notional_est = round(risk_usd / sl_est, 2)
+
+    open_tr = db.query(Trade).filter(
+        Trade.account_id == 2,
+        Trade.symbol == symbol,
+        Trade.status == "OPEN",
+    ).first()
+    open_dict = None
+    if open_tr:
+        mark = float(live_pos["mark_price"]) if live_pos else float(open_tr.entry_price)
+        sign = 1.0 if open_tr.side == "LONG" else -1.0
+        upnl = float(live_pos["unrealized_pnl"]) if live_pos else (sign * (mark - open_tr.entry_price) * open_tr.size)
+        open_dict = {
+            "id": open_tr.id,
+            "side": open_tr.side,
+            "entry_price": open_tr.entry_price,
+            "mark_price": round(mark, 4),
+            "stop_loss": open_tr.stop_loss,
+            "take_profit": open_tr.take_profit,
+            "size": open_tr.size,
+            "upnl_usd": round(upnl, 2),
+            "entry_time": open_tr.entry_time.isoformat() if open_tr.entry_time else None,
+        }
+
+    closed = db.query(Trade).filter(
+        Trade.account_id == 2,
+        Trade.symbol == symbol,
+        Trade.status == "CLOSED",
+    ).all()
+    total_pnl = sum(float(t.pnl or 0.0) for t in closed)
+    wins = sum(1 for t in closed if (t.pnl or 0.0) > 0)
+
+    return {
+        "configured": configured,
+        "enabled": enabled,
+        "label": mirror_trader.account_label,
+        "symbol": symbol,
+        "total_balance": round(total_bal, 2),
+        "free_balance": round(free_bal, 2),
+        "effective_capital": eff_cap,
+        "risk_pct": risk_pct,
+        "allocation_pct": alloc_pct,
+        "risk_usd": risk_usd,
+        "notional_usd": notional_est,
+        "min_notional_usd": 5.5,
+        "open_trade": open_dict,
+        "live_position": live_pos,
+        "stats": {
+            "closed_count": len(closed),
+            "wins": wins,
+            "total_pnl": round(total_pnl, 2),
+        },
+    }
+
+
+@app.post("/api/account2/toggle")
+async def toggle_account2(req: Account2ToggleRequest, db: Session = Depends(get_db)):
+    if not (mirror_trader.exchange.api_key and mirror_trader.exchange.secret_key):
+        return {"status": "error", "message": "Chưa cấu hình API Key Nick 2 trong .env!"}
+    st = db.query(Settings).first()
+    if not st:
+        st = Settings(risk_pct=10.0, account2_enabled=bool(req.enabled))
+        db.add(st)
+    else:
+        st.account2_enabled = bool(req.enabled)
+    db.commit()
+    mirror_trader.is_running = bool(req.enabled)
+    mirror_trader.log(f"{'ĐÃ BẬT' if req.enabled else 'ĐÃ TẠM DỪNG'} Mirror {mirror_trader._own_symbol()} cho {mirror_trader.account_label}.")
+    return {"status": "ok", "enabled": mirror_trader.is_running}
+
+
+@app.post("/api/account2/close_position")
+async def close_account2_position():
+    import os
+    if not (mirror_trader.exchange.api_key and mirror_trader.exchange.secret_key):
+        return {"status": "error", "message": "Chưa cấu hình API Key Nick 2 trong .env!"}
+    bot_mode = os.getenv("BOT_MODE", "XRP")
+    symbol = "XRP/USDT" if bot_mode == "XRP" else "SOL/USDT"
+    symbol_raw = symbol.replace('/', '')
+    async with mirror_trader._trade_lock:
+        try:
+            await mirror_trader.exchange.close_position(symbol)
+            try:
+                await mirror_trader.exchange.exchange.fapiPrivateDeleteAlgoOpenOrders({'symbol': symbol_raw})
+            except Exception:
+                pass
+            await mirror_trader._finalize_closed_trades_in_db(symbol, reason_note="Đóng thủ công Nick 2 trên Web UI")
+            return {"status": "ok", "message": f"Đã đóng vị thế và hủy toàn bộ lệnh {symbol} của {mirror_trader.account_label}!"}
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
 
 @app.get("/api/configs")
 def get_configs(db: Session = Depends(get_db)):
@@ -334,13 +457,30 @@ def get_klines(symbol: str, interval: str, limit: int = 1000, endTime: int = Non
     cache_key = f"{symbol}_{interval}"
     
     if cache_key not in KLINES_CACHE:
-        # Fallback to direct fetch if cache is still building
+        # Fallback to direct fetch if cache is still building (supports limit > 1000 via multi-page endTime)
         import ccxt
         exchange = ccxt.binance({'options': {'defaultType': 'future'}})
-        params = {}
-        if endTime:
-            params['endTime'] = endTime
-        ohlcv = exchange.fetch_ohlcv(symbol.replace('USDT', '/USDT'), interval, limit=limit, params=params)
+        ccxt_sym = symbol.replace('USDT', '/USDT')
+        if limit <= 1000:
+            params = {'endTime': endTime} if endTime else {}
+            ohlcv = exchange.fetch_ohlcv(ccxt_sym, interval, limit=limit, params=params)
+        else:
+            all_candles = []
+            cur_end = endTime
+            rem = limit
+            while rem > 0:
+                b_lim = min(rem, 1000)
+                params = {'endTime': cur_end} if cur_end is not None else {}
+                batch = exchange.fetch_ohlcv(ccxt_sym, interval, limit=b_lim, params=params)
+                if not batch:
+                    break
+                all_candles = batch + all_candles
+                cur_end = int(batch[0][0]) - 1
+                rem -= len(batch)
+                if len(batch) < b_lim:
+                    break
+            dedup = {int(c[0]): c for c in all_candles}
+            ohlcv = [dedup[k] for k in sorted(dedup.keys())][-limit:]
         formatted = [{"time": int(d[0] / 1000), "open": float(d[1]), "high": float(d[2]), "low": float(d[3]), "close": float(d[4]), "volume": float(d[5])} for d in ohlcv]
         return {"status": "success", "data": formatted}
         

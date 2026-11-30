@@ -12,7 +12,18 @@ BOT_MODE = os.getenv("BOT_MODE", "XRP") # "XRP" or "SOL"
 # Load corresponding trading engine
 from engine.trader import TradingEngine
 
-trader_instance = TradingEngine()
+trader_instance = TradingEngine(account_id=1, account_label="NICK 1")
+
+_acc2_key = (os.getenv("BINANCE_API_KEY_2") or "").strip()
+_acc2_sec = (os.getenv("BINANCE_SECRET_KEY_2") or "").strip()
+_acc2_label = (os.getenv("ACCOUNT_2_LABEL") or "NICK 2 — CHỊ").strip() or "NICK 2 — CHỊ"
+mirror_trader = TradingEngine(
+    account_id=2,
+    account_label=_acc2_label,
+    api_key=_acc2_key,
+    secret_key=_acc2_sec,
+)
+trader_instance.mirror_trader = mirror_trader
 
 async def verify_futures_source(symbol, interval):
     import httpx
@@ -32,63 +43,108 @@ async def verify_futures_source(symbol, interval):
     except Exception as e:
         print(f"Futures source self-check could not run: {e}")
 
+async def _sync_clock_offset_ms() -> int:
+    try:
+        t0 = int(time.time() * 1000)
+        srv = await trader_instance.exchange.exchange.fapiPublicGetTime()
+        t1 = int(time.time() * 1000)
+        srv_ms = int(srv.get('serverTime', (t0 + t1) // 2))
+        offset = srv_ms - ((t0 + t1) // 2)
+        if abs(offset) < 60_000:
+            return offset
+    except Exception as e:
+        print(f"Clock sync warning (using local UTC clock): {e}")
+        await trader_instance.exchange.reset_session()
+    return 0
+
 async def binance_ws_loop():
     if BOT_MODE == "XRP":
         symbol = "XRP/USDT"
         interval = "5m"
         loop_interval = 300
+        max_retry_age = 90
     else:
         symbol = "SOL/USDT"
         interval = "4h"
         loop_interval = 14400
+        max_retry_age = 600
         
     print(f"Starting {BOT_MODE} Bot Engine on {symbol} {interval}...")
     await verify_futures_source(symbol, interval)
     
-    last_candle_time = 0
+    clock_offset_ms = await _sync_clock_offset_ms()
+    last_clock_sync = time.time()
+    now_init_sec = int((time.time() * 1000 + clock_offset_ms) // 1000)
+    # Khởi tạo mốc nến đã đóng gần nhất theo giờ chuẩn Binance (tăng đơn điệu 100%, không bao giờ lùi ngược)
+    last_candle_time = ((now_init_sec // loop_interval) - 1) * loop_interval
     last_manage_time = 0
+    last_heartbeat_time = 0
+    print(f"[{BOT_MODE}] Clock offset={clock_offset_ms:+d}ms | Initialized last_candle_time={last_candle_time}")
+    sys.stdout.flush()
     
     while True:
         try:
+            now_wall = time.time()
+            if now_wall - last_clock_sync >= 1800:
+                clock_offset_ms = await _sync_clock_offset_ms()
+                last_clock_sync = now_wall
+
+            now_srv_ms = int(now_wall * 1000) + clock_offset_ms
+            current_bucket_sec = (now_srv_ms // 1000 // loop_interval) * loop_interval
+            target_closed_sec = current_bucket_sec - loop_interval
+            sec_into_bar = (now_srv_ms / 1000.0) - current_bucket_sec
+
+            # ƯU TIÊN SỐ 1: Bắt đúng từng cây nến vừa đóng cửa (0% sót nến, 0% trùng nến do lệch CDN)
+            if target_closed_sec > last_candle_time:
+                if sec_into_bar < 1.5:
+                    await asyncio.sleep(1.5 - sec_into_bar)
+                    now_srv_ms = int(time.time() * 1000) + clock_offset_ms
+                    sec_into_bar = (now_srv_ms / 1000.0) - current_bucket_sec
+
+                print(f"Candle Closed at {target_closed_sec}! Triggering Engine...")
+                sys.stdout.flush()
+                ok = await trader_instance.on_candle_closed(BOT_MODE, expected_open_ms=target_closed_sec * 1000)
+                if ok:
+                    last_candle_time = max(last_candle_time, target_closed_sec)
+                else:
+                    if sec_into_bar <= max_retry_age:
+                        print(f"[{BOT_MODE}] Candle {target_closed_sec} waiting for finalized Binance bar ({sec_into_bar:.1f}s), retrying in 1.5s...")
+                        sys.stdout.flush()
+                        await asyncio.sleep(1.5)
+                        continue
+                    else:
+                        print(f"[{BOT_MODE}] WARNING: Candle {target_closed_sec} exceeded max retry window ({sec_into_bar:.1f}s), advancing.")
+                        sys.stdout.flush()
+                        last_candle_time = max(last_candle_time, target_closed_sec)
+
             now_ts = int(time.time())
             if now_ts - last_manage_time >= 30:
                 last_manage_time = now_ts
-                await trader_instance.manage_open_trades()
+                try:
+                    await trader_instance.manage_open_trades()
+                except Exception as e_m:
+                    print(f"[{BOT_MODE}] manage_open_trades warning: {e_m}", flush=True)
+                if mirror_trader.exchange.api_key and mirror_trader.exchange.secret_key:
+                    try:
+                        await mirror_trader.manage_open_trades()
+                    except Exception as e_m2:
+                        print(f"[{BOT_MODE}] [NICK 2] manage_open_trades warning: {e_m2}", flush=True)
 
-            ohlcv = await trader_instance.exchange.fetch_ohlcv(symbol, interval, limit=2)
-            if not ohlcv or len(ohlcv) < 2:
-                await asyncio.sleep(2)
-                continue
-                
-            current_candle_data = ohlcv[-1]
-            closed_candle_data = ohlcv[-2]
-            
-            candle_time = int(closed_candle_data[0] / 1000)
-            
-            if int(time.time()) % 10 == 0:
-                print(f"REST Polling {symbol} {interval} alive, latest close: {current_candle_data[4]}")
-                sys.stdout.flush()
-                
-            if last_candle_time != 0 and candle_time > last_candle_time:
-                print(f"Candle Closed at {candle_time}! Triggering Engine...")
-                sys.stdout.flush()
-                await trader_instance.on_candle_closed(BOT_MODE)
-                
-            last_candle_time = candle_time
-            
-            now_ts = int(time.time())
-            seconds_into_candle = now_ts % loop_interval
-            seconds_to_next_candle = loop_interval - seconds_into_candle
-            
-            # Đón nến đóng siêu tốc: Trong 3s trước khi đóng nến và 6s đầu nến mới,
-            # bot thăm dò dồn dập mỗi 0.5s (500ms). Sàn vừa chốt lúc :01 là bot bắt ngay lập tức!
-            if seconds_into_candle <= 6 or seconds_to_next_candle <= 3:
-                await asyncio.sleep(0.5)
-            elif seconds_to_next_candle > 10:
-                await asyncio.sleep(8)
-            else:
-                await asyncio.sleep(1.5)
+            if now_ts - last_heartbeat_time >= 15:
+                last_heartbeat_time = now_ts
+                ohlcv = await trader_instance.exchange.fetch_ohlcv(symbol, interval, limit=2)
+                if ohlcv and len(ohlcv) >= 1:
+                    print(f"REST Polling {symbol} {interval} alive, latest close: {ohlcv[-1][4]}")
+                    sys.stdout.flush()
+
+            # Tính chính xác thời gian ngủ để thức dậy đúng mốc +1.50s của cây nến kế tiếp
+            now_srv_ms = int(time.time() * 1000) + clock_offset_ms
+            sec_into_bar = (now_srv_ms / 1000.0) - ((now_srv_ms // 1000 // loop_interval) * loop_interval)
+            sec_to_next_trigger = (loop_interval - sec_into_bar) + 1.5
+            await asyncio.sleep(min(8.0, max(0.2, sec_to_next_trigger)))
                 
         except Exception as e:
-            print(f"REST Polling error: {e}. Retrying in 5s...")
-            await asyncio.sleep(5)
+            print(f"REST Polling error: {e}. Resetting session & retrying in 3s...")
+            sys.stdout.flush()
+            await trader_instance.exchange.reset_session()
+            await asyncio.sleep(3)
