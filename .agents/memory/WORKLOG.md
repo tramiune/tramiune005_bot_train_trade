@@ -4,6 +4,9 @@ File này lưu trữ các mốc nghiên cứu định lượng, cập nhật chi
 
 ## Nhật ký công việc gần đây (Mới nhất ở trên)
 
+### [2026-11-30 15:33] Đồng bộ 100% code Production 3 Bot (SOL, XRP, LINK) từ VPS lên GitHub main (`34f6648`)
+- Đã đồng bộ web_app/backend/engine/trader.py (MD5 514e8448...) & exchange.py (MD5 9d4f1cde...) khớp 100% VPS cùng toàn bộ bot_link/ (LIMIT entry + TAKE_PROFIT Limit TP) và giao diện 3 tab + Account2Card.tsx, lọc sạch .db/.env và push lên GitHub nhánh main (0% đụng vào VPS đang chạy).
+
 ### [2026-11-30 15:32] Tăng cường bảo mật SSH VPS (đổi pass root + SSH Key + khóa Password từ Internet) (`3029fb8`)
 - Đã tạo SSH Key ~/.ssh/vps_kaling_ed25519 trên máy Mac và cấu hình ~/.ssh/config tự động đăng nhập không cần mật khẩu cho cả 165.101.46.68 & 100.127.204.111 (KHÔNG dùng mật khẩu cũ nữa). Đã đổi mật khẩu root mới trên VPS, thêm /etc/ssh/sshd_config.d/00-hardening.conf (tắt PasswordAuthentication từ Internet, chỉ cho phép PasswordAuthentication bên trong mạng Tailscale 100.64.0.0/10 cho máy ở nhà), thêm rule UFW 22/tcp on tailscale0. Đang giữ tạm rule 22/tcp public cho tới khi người dùng bật Tailscale trên Mac để test ssh 100.127.204.111 rồi mới đóng hẳn port 22 public. 3 bot online nguyên vẹn.
 
