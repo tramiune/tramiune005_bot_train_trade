@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bot #4 — 12H Squeeze (27 Coin · Gói B)</title>
+  <style>
+    :root { --bg:#0b0f17; --card:#131a26; --border:#233047; --text:#e5ecf6; --muted:#8fa3bf; --green:#10b981; --red:#ef4444; --amber:#f59e0b; --blue:#3b82f6; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); font-size:14px; }
+    .wrap { max-width:1360px; margin:0 auto; padding:18px; }
+    header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:16px; }
+    h1 { margin:0; font-size:20px; display:flex; align-items:center; gap:10px; }
+    .pill { font-size:11px; padding:3px 9px; border-radius:999px; font-weight:600; }
+    .pill.live { background:rgba(16,185,129,.18); color:var(--green); border:1px solid rgba(16,185,129,.4); }
+    .pill.off { background:rgba(239,68,68,.18); color:var(--red); border:1px solid rgba(239,68,68,.4); }
+    .pill.warn { background:rgba(245,158,11,.18); color:var(--amber); border:1px solid rgba(245,158,11,.4); }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; margin-bottom:14px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; }
+    .card h2 { margin:0 0 10px; font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); }
+    .val { font-size:22px; font-weight:700; }
+    .sub { color:var(--muted); font-size:12px; margin-top:4px; }
+    .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+    button { background:var(--blue); color:#fff; border:none; border-radius:7px; padding:7px 13px; font-weight:600; cursor:pointer; font-size:13px; }
+    button.sec { background:#1f2b3f; color:var(--text); border:1px solid var(--border); }
+    button.danger { background:var(--red); }
+    button.ok { background:var(--green); }
+    input, select { background:#0e1522; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px 8px; width:90px; }
+    table { width:100%; border-collapse:collapse; font-size:12.5px; }
+    th, td { padding:7px 8px; border-bottom:1px solid #1d2738; text-align:left; }
+    th { color:var(--muted); font-weight:600; font-size:11.5px; text-transform:uppercase; }
+    .pos { color:var(--green); font-weight:600; }
+    .neg { color:var(--red); font-weight:600; }
+    .sq { background:rgba(245,158,11,.15); color:var(--amber); padding:2px 6px; border-radius:4px; font-weight:600; font-size:11px; }
+    .logbox { max-height:240px; overflow-y:auto; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; line-height:1.45; }
+    .excl { opacity:.55; }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>⚡ Bot #4 — 12H Volatility Squeeze <span id="badgeActive" class="pill off">...</span> <span id="badgeMode" class="pill warn">LIVE</span></h1>
+      <div class="sub">Quét 30 coin lúc 07:00 & 19:00 VN (đo Breadth ≥ 2) · Chỉ giao dịch 27 coin (cấm tuyệt đối SOL / LINK / XRP)</div>
+    </div>
+    <div class="row">
+      <button class="sec" onclick="scanNow()">🔄 Quét Radar 12H</button>
+      <button id="btnToggle" class="ok" onclick="toggleActive()">Bật/Tắt Bot</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Nick 1 (Chính)</h2>
+      <div class="val" id="n1Bal">$0.00</div>
+      <div class="sub" id="n1Sub">Free: $0.00 · Vị thế Bot #4: 0</div>
+    </div>
+    <div class="card">
+      <h2>Nick 2 (Mirror)</h2>
+      <div class="val" id="n2Bal">$0.00</div>
+      <div class="sub" id="n2Sub">Free: $0.00 · Vị thế Bot #4: 0</div>
+    </div>
+    <div class="card">
+      <h2>Radar Nén 12H (30 Coin)</h2>
+      <div class="val" id="radSq">0 / 30</div>
+      <div class="sub" id="radSub">Phá Don30 gần nhất: L=0 / S=0</div>
+    </div>
+    <div class="card">
+      <h2>Thông số Gói B</h2>
+      <div class="row" style="gap:8px;font-size:12px">
+        <label>Wave% <input id="inWave" type="number" step="0.1" /></label>
+        <label>Cap% <input id="inCap" type="number" step="0.1" /></label>
+        <label>SL% <input id="inSl" type="number" step="0.1" /></label>
+        <label>TP% <input id="inTp" type="number" step="0.5" /></label>
+        <label>Nick2 <select id="inAcc2"><option value="true">BẬT</option><option value="false">TẮT</option></select></label>
+        <button onclick="saveSettings()">Lưu</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:14px">
+    <h2>Vị thế đang mở (Bot #4 — 27 Coin)</h2>
+    <table>
+      <thead><tr><th>Nick</th><th>Coin</th><th>Chiều</th><th>Entry</th><th>SL (-1.5%)</th><th>TP (+22.5%)</th><th>Notional / Lev</th><th>Risk%</th><th>Vol / TBR</th><th></th></tr></thead>
+      <tbody id="openBody"><tr><td colspan="10" class="sub">Chưa có lệnh nào đang mở.</td></tr></tbody>
+    </table>
+  </div>
+
+  <div class="card" style="margin-bottom:14px">
+    <h2>Bảng Radar 30 Coin (Nến 12H vừa đóng) — Ưu tiên hiện coin đang nén BBW ≤ q15</h2>
+    <div style="max-height:360px;overflow-y:auto">
+      <table>
+        <thead><tr><th>Coin</th><th>Trạng thái</th><th>Đóng 12H</th><th>BBW / q15</th><th>Nén?</th><th>Cách Don30 H/L</th><th>Vol Ratio</th><th>TakerBuy%</th><th>Tín hiệu</th></tr></thead>
+        <tbody id="radarBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Lịch sử lệnh đã đóng</h2>
+      <div style="max-height:240px;overflow-y:auto">
+        <table>
+          <thead><tr><th>Nick</th><th>Coin</th><th>Chiều</th><th>Lý do</th><th>PnL (USDT)</th><th>R</th></tr></thead>
+          <tbody id="closedBody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Nhật ký hệ thống</h2>
+      <div class="logbox" id="logBox"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const API = window.location.pathname.includes('/api/squeeze') ? '/api/squeeze' : '/api';
+let curSettings = {};
+
+async function loadStatus() {
+  try {
+    const r = await fetch(`${API}/status`);
+    const d = await r.json();
+    curSettings = d.settings || {};
+
+    const bAct = document.getElementById('badgeActive');
+    bAct.textContent = curSettings.is_active ? 'ĐANG CHẠY' : 'TẠM DỪNG';
+    bAct.className = 'pill ' + (curSettings.is_active ? 'live' : 'off');
+    document.getElementById('badgeMode').textContent = curSettings.execution_mode || 'LIVE';
+    const btn = document.getElementById('btnToggle');
+    btn.textContent = curSettings.is_active ? '⏸ Tạm dừng Bot' : '▶ Bật Bot';
+    btn.className = curSettings.is_active ? 'danger' : 'ok';
+
+    if (document.activeElement.tagName !== 'INPUT' && document.activeElement.tagName !== 'SELECT') {
+      document.getElementById('inWave').value = curSettings.wave_risk_pct;
+      document.getElementById('inCap').value = curSettings.max_coin_risk_pct;
+      document.getElementById('inSl').value = curSettings.sl_pct;
+      document.getElementById('inTp').value = curSettings.tp_pct;
+      document.getElementById('inAcc2').value = String(!!curSettings.account2_enabled);
+    }
+
+    const n1p = Object.keys(d.nick1.positions || {}).length;
+    document.getElementById('n1Bal').textContent = `$${(d.nick1.total || 0).toLocaleString('en-US', {minimumFractionDigits:2})}`;
+    document.getElementById('n1Sub').textContent = `Free: $${(d.nick1.free || 0).toFixed(2)} · Vị thế Bot #4: ${n1p}`;
+
+    const n2p = Object.keys(d.nick2.positions || {}).length;
+    document.getElementById('n2Bal').textContent = `$${(d.nick2.total || 0).toLocaleString('en-US', {minimumFractionDigits:2})}`;
+    document.getElementById('n2Sub').textContent = `Free: $${(d.nick2.free || 0).toFixed(2)} · Mirror: ${d.nick2.enabled ? 'BẬT' : 'TẮT'} · Vị thế: ${n2p}`;
+
+    const sum = (d.radar && d.radar.summary) || {};
+    document.getElementById('radSq').textContent = `${sum.squeezed_count || 0} / ${sum.scanned_ready || 0} coin nén`;
+    document.getElementById('radSub').textContent = `Don30 gần nhất: L=${sum.raw_long_count || 0} / S=${sum.raw_short_count || 0} (Cần ≥ ${curSettings.min_breadth || 2})`;
+
+    // Open trades
+    const ob = document.getElementById('openBody');
+    if (!d.open_trades || d.open_trades.length === 0) {
+      ob.innerHTML = '<tr><td colspan="10" class="sub">Chưa có lệnh nào đang mở.</td></tr>';
+    } else {
+      ob.innerHTML = d.open_trades.map(t => `
+        <tr>
+          <td>Nick ${t.account_id}</td>
+          <td><b>${t.symbol}</b></td>
+          <td class="${t.side==='LONG'?'pos':'neg'}">${t.side}</td>
+          <td>${t.entry_price}</td>
+          <td class="neg">${t.stop_loss}</td>
+          <td class="pos">${t.take_profit}</td>
+          <td>$${t.notional_usd} (${t.leverage}x)</td>
+          <td>${t.risk_pct_used}%</td>
+          <td>${t.signal_vrat}x / ${(t.signal_tbr*100).toFixed(1)}%</td>
+          <td><button class="danger" style="padding:3px 8px;font-size:11px" onclick="closeTrade(${t.id},${t.account_id})">Đóng</button></td>
+        </tr>`).join('');
+    }
+
+    // Radar table (sort squeezed first)
+    const coins = (d.radar && d.radar.coins) || {};
+    const rows = Object.entries(coins).sort((a,b) => (b[1].is_squeezed?1:0) - (a[1].is_squeezed?1:0) || a[0].localeCompare(b[0]));
+    document.getElementById('radarBody').innerHTML = rows.map(([sym, c]) => {
+      const excl = !c.tradable;
+      const sig = c.final_side !== 'NONE' ? `<b class="${c.final_side==='LONG'?'pos':'neg'}">${c.final_side}</b>` : (c.raw_side !== 'NONE' ? `${c.raw_side} (chặn TBR)` : '—');
+      return `<tr class="${excl?'excl':''}">
+        <td><b>${sym}</b></td>
+        <td>${excl ? '🔒 Chỉ đo Breadth' : '✅ Giao dịch'}</td>
+        <td>${c.close ?? '—'}</td>
+        <td>${c.bbw_prev ?? '—'} / ${c.bbw_q15 ?? '—'}</td>
+        <td>${c.is_squeezed ? '<span class="sq">ĐANG NÉN</span>' : '—'}</td>
+        <td>${c.dist_up_pct!=null ? `H:${c.dist_up_pct}% / L:${c.dist_dn_pct}%` : '—'}</td>
+        <td>${c.vrat ?? '—'}x</td>
+        <td>${c.tbr_pct ?? '—'}%</td>
+        <td>${sig}</td>
+      </tr>`;
+    }).join('');
+
+    // Closed trades
+    const cb = document.getElementById('closedBody');
+    cb.innerHTML = (d.closed_trades || []).length === 0
+      ? '<tr><td colspan="6" class="sub">Chưa có lệnh đã đóng.</td></tr>'
+      : d.closed_trades.map(t => `<tr>
+          <td>N${t.account_id}</td><td><b>${t.symbol}</b></td><td>${t.side}</td><td>${t.exit_reason||'—'}</td>
+          <td class="${t.pnl>=0?'pos':'neg'}">${t.pnl>=0?'+':''}${t.pnl}</td>
+          <td class="${t.r_multiple>=0?'pos':'neg'}">${t.r_multiple>=0?'+':''}${t.r_multiple}R</td>
+        </tr>`).join('');
+
+    // Logs
+    document.getElementById('logBox').innerHTML = (d.logs || []).map(l =>
+      `<div><span style="color:#64748b">${(l.timestamp||'').slice(5,19).replace('T',' ')}</span> [${l.level}] ${l.message}</div>`
+    ).join('');
+  } catch (e) { console.error(e); }
+}
+
+async function saveSettings() {
+  await fetch(`${API}/settings`, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({
+      wave_risk_pct: parseFloat(document.getElementById('inWave').value),
+      max_coin_risk_pct: parseFloat(document.getElementById('inCap').value),
+      sl_pct: parseFloat(document.getElementById('inSl').value),
+      tp_pct: parseFloat(document.getElementById('inTp').value),
+      account2_enabled: document.getElementById('inAcc2').value === 'true',
+    })
+  });
+  await loadStatus();
+}
+
+async function toggleActive() {
+  await fetch(`${API}/settings`, {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ is_active: !curSettings.is_active })
+  });
+  await loadStatus();
+}
+
+async function scanNow() {
+  await fetch(`${API}/scan-now`, { method:'POST' });
+  await loadStatus();
+}
+
+async function closeTrade(id, accId) {
+  if (!confirm(`Đóng lệnh #${id} trên Nick ${accId}?`)) return;
+  await fetch(`${API}/trades/${id}/close?account_id=${accId}`, { method:'POST' });
+  await loadStatus();
+}
+
+loadStatus();
+setInterval(loadStatus, 15000);
+</script>
+</body>
+</html>

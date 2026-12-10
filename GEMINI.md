@@ -9,15 +9,23 @@ Tài liệu này được nạp tự động cho **mọi phiên chat** trong `/U
 - **Repo Local**: `/Users/finn/Documents/WEB/tramiune005_bot_train_trade` (GitHub nhánh `main`).
 - **VPS Production Đang Chạy Thật**:
   - **IP**: `165.101.46.68` (user `root`). *(Lưu ý: Tuyệt đối không commit mật khẩu thô mới lên Git. Nếu phiên chat bị nén ngữ cảnh quên cách gọi SSH/expect vào VPS `165.101.46.68`, hãy chạy `python3 .agents/scripts/inspect_chat.py --search "165.101.46.68"` để xem lại mẫu lệnh kết nối).*
-  - **Kiến trúc Dual-Bot trên 1 tài khoản Binance USD-M Futures** (chia vốn qua `VirtualWallet`):
+  - **Kiến trúc 4-Bot (Gói B) trên 2 tài khoản Binance USD-M Futures (Nick 1 + Mirror Nick 2)**:
     1. **`bot-xrp` (PM2 `bot-xrp`)**:
-       - Thư mục trên VPS: `/root/bot_xrp/web_app/backend` (`BOT_MODE=XRP`, Uvicorn port `8000`, Web UI Nginx cổng `:81`, DB: `/root/bot_xrp/web_app/backend/trading_bot.db`).
-       - Chiến lược: **`XRP/USDT` 5m Nadaraya-Watson + RSI + Bộ lọc Đa Khung 1H** (`web_app/backend/engine/strategies/xrp_nada_final.py`).
-       - Logic: Quét biên Nadaraya-Watson `5m` (`h=8, mult=3.0`), `RSI(14) <= 20` (Long) hoặc `>= 80` (Short), `Volume < 2.4x SMA20`, `SL = 0.75%`, `TP = 11.25% (RR 15)`. Riêng chiều **LONG** bắt buộc thoả thêm 3 bộ lọc `1H`: `SOL 1H Close < EMA20`, `XRP 1H Close < EMA100`, `XRP 5m ATR(14) <= 1.0%`.
+       - Thư mục trên VPS: `/root/bot_xrp/web_app/backend` (`BOT_MODE=XRP`, Uvicorn port `8000`, Web UI Nginx cổng `:82`, DB: `/root/bot_xrp/web_app/backend/trading_bot.db`).
+       - Risk live (Gói B): Ví ảo `50%` × `risk_pct 9.0%` (`1R = 4.5%` tổng TK).
+       - Chiến lược: **`XRP/USDT` 5m Nadaraya-Watson (`h=8, mult=3.0`) + `RSI(14) < 20 / > 80` + `Vol <= 2.4x` + Bộ 3 Lọc 1H cho CẢ 2 CHIỀU** (`LONG`: `SOL 1H < EMA20`, `XRP 1H < EMA100`; `SHORT`: `SOL 1H >= EMA20`, `XRP 1H >= EMA100`; chung: `XRP 5m ATR14 <= 1.00%`). Vào `LIMIT @ close`, **`SL -0.55%`**, **BE `+6% → +0.20%`**, **TP1 50% @ `+17.5%`** (khoá SL `+15%`), **TP2 50% @ `+33.5%`**.
     2. **`bot-sol` (PM2 `bot-sol`)**:
-       - Thư mục trên VPS: `/root/bot_sol/web_app/backend` (`BOT_MODE=SOL`, Uvicorn port `8001`, Web UI Nginx cổng `:82`, DB: `/root/bot_sol/web_app/backend/trading_bot.db`).
-       - Chiến lược: **`SOL/USDT` 4H Supertrend (`ATR 17, Factor 4.4`)** (`web_app/backend/engine/strategies/sol_supertrend.py`).
-       - Logic: Đánh đảo chiều liên tục (`LONG` $\leftrightarrow$ `SHORT`) ngay khi đóng nến `4H` có tín hiệu lật Supertrend; luôn treo lệnh bảo hiểm cứng `STOP_MARKET` cách `15%` trên sàn Binance (`take_profit = 0.0`, thoát lệnh và đảo chiều khi nến `4H` đóng cửa vượt mốc Supertrend).
+       - Thư mục trên VPS: `/root/bot_sol/web_app/backend` (`BOT_MODE=SOL`, Uvicorn port `8001`, Web UI Nginx cổng `:81`, DB: `/root/bot_sol/web_app/backend/trading_bot.db`).
+       - Risk live (Gói B): Ví ảo `50%` × `risk_pct 10.0%` (`1R = 5.0%` tổng TK, size theo khoảng cách tới đường Supertrend).
+       - Chiến lược: **`SOL/USDT` 4H Supertrend (`ATR 17, Factor 4.4`)** (`web_app/backend/engine/strategies/sol_supertrend.py`). Đánh đảo chiều liên tục (`LONG` $\leftrightarrow$ `SHORT`) ngay khi đóng nến `4H` (`LIMIT @ close`), treo SL phòng hộ sập VPS `+15%` ngoài đường Supertrend.
+    3. **`bot-link` (PM2 `bot-link`)**:
+       - Thư mục trên VPS: `/root/bot_link/backend` (Uvicorn port `8002`, Web UI Nginx cổng `:83`, DB: `/root/bot_link/backend/bot_link.db`).
+       - Risk live (Gói B): Ví `100%` × `risk_pct 2.5%` (`1R = 2.5%` tổng TK).
+       - Chiến lược: **`LINK/USDT` 30m NW (`h=8, mult=3.0`) + `RSI(14) < 30 / > 70` + `Vol <= 2.4x` + Lọc Funding ngược đám đông** (`bot_link/backend/engine/strategy_link_30m.py`). Vào `MARKET`, `SL 2.0%` (`STOP_MARKET`), `TP 24.0%` (`TAKE_PROFIT` Conditional Limit `0.02%`, RR `1:12`).
+    4. **`bot-squeeze` (PM2 `bot-squeeze`)**:
+       - Thư mục trên VPS: `/root/bot_squeeze/backend` (Uvicorn port `8003`, Web UI Nginx cổng `:84` trên Tailscale, DB: `/root/bot_squeeze/backend/bot_squeeze.db`).
+       - Risk live (Gói B): **`3.0%/sóng`** chia đều các coin vào trong sóng, trần **`1.8%/coin`**, tối đa `6` sóng mở đồng thời, chừa quỹ đệm `20%` free margin cho 3 bot live.
+       - Chiến lược: **12H Volatility Compression Squeeze Breakout (`C4_B2`, 27 coin)** (`bot_squeeze/backend/engine/strategy_squeeze_12h.py`). Quét 30 coin lúc `07:00` & `19:00` VN đo `RawDon30 Breadth >= 2`, lọc `BBW(20)_prev <= q15(100b)` + `Donchian(30)` + `Vol >= 1.5x` + `TakerFlow >= 52% / <= 48%`. **Tường lửa cứng cấm tuyệt đối `SOLUSDT`, `LINKUSDT`, `XRPUSDT`** (chỉ đánh `27` coin còn lại). Vào `MARKET`, `SL 1.5%` (`STOP_MARKET`, tự đóng khẩn nếu lỗi SL), `TP 22.5%` (`TAKE_PROFIT` Limit `0.02%`, RR `1:15`), Watchdog 20s tự vá SL/TP.
 
 ---
 
