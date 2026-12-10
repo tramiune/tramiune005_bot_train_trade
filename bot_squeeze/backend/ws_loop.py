@@ -31,7 +31,7 @@ async def _sync_clock_offset_ms() -> int:
             return offset
     except Exception as e:
         print(f"[SQUEEZE 12H] Clock sync warning: {e}", flush=True)
-        await trader_instance.exchange.reset_session()
+        await trader_instance.exchange.reset_public_session()
     return 0
 
 
@@ -41,12 +41,30 @@ async def squeeze_12h_loop():
         f"(Scan={len(SCAN_30_COINS)} coins, Trade={len(TRADABLE_27_COINS)} coins, Excluded=SOL/LINK/XRP)...",
         flush=True,
     )
+    # Initialize Nick 1 and Nick 2 in separate blocks so a transient error on one never blocks the other
     try:
         await trader_instance.exchange.load_markets()
-        if mirror_trader.exchange.has_credentials:
-            await mirror_trader.exchange.load_markets()
+        if trader_instance.exchange.has_credentials:
+            await trader_instance.exchange.ensure_hedge_mode_known()
+            print(
+                f"[SQUEEZE 12H] Nick 1 ready: markets={len(trader_instance.exchange.exchange.markets or {})}, "
+                f"hedge_mode={trader_instance.exchange.is_hedge_mode}",
+                flush=True,
+            )
     except Exception as e:
-        print(f"[SQUEEZE 12H] Initial load_markets warning: {e}", flush=True)
+        print(f"[SQUEEZE 12H] Nick 1 startup init warning: {e}", flush=True)
+
+    if mirror_trader.exchange.has_credentials:
+        try:
+            await mirror_trader.exchange.load_markets()
+            await mirror_trader.exchange.ensure_hedge_mode_known()
+            print(
+                f"[SQUEEZE 12H] Nick 2 ready: markets={len(mirror_trader.exchange.exchange.markets or {})}, "
+                f"hedge_mode={mirror_trader.exchange.is_hedge_mode}",
+                flush=True,
+            )
+        except Exception as e:
+            print(f"[SQUEEZE 12H] Nick 2 startup init warning: {e}", flush=True)
 
     # Initial read-only radar warmup for Dashboard (does NOT fire trades on old bar)
     try:
@@ -63,13 +81,21 @@ async def squeeze_12h_loop():
 
     clock_offset_ms = await _sync_clock_offset_ms()
     last_clock_sync = time.time()
-    now_init_sec = int((time.time() * 1000 + clock_offset_ms) // 1000)
-    last_candle_time = ((now_init_sec // LOOP_INTERVAL_SEC) - 1) * LOOP_INTERVAL_SEC
+    now_init_ms = int(time.time() * 1000) + clock_offset_ms
+    init_bucket_sec = (now_init_ms // 1000 // LOOP_INTERVAL_SEC) * LOOP_INTERVAL_SEC
+    init_sec_into_bar = (now_init_ms / 1000.0) - init_bucket_sec
+    # If restarted right after a 12H boundary (<= 30s), still evaluate the just-closed bar
+    # (DB dedup in SqueezeTrade guarantees zero duplicate orders if already traded).
+    if init_sec_into_bar <= 30.0:
+        last_candle_time = init_bucket_sec - 2 * LOOP_INTERVAL_SEC
+    else:
+        last_candle_time = init_bucket_sec - LOOP_INTERVAL_SEC
     last_manage_time = 0.0
     max_retry_age = 300.0
 
     print(
-        f"[SQUEEZE 12H] Clock offset={clock_offset_ms:+d}ms | Initialized last_candle_time={last_candle_time}",
+        f"[SQUEEZE 12H] Clock offset={clock_offset_ms:+d}ms | Initialized last_candle_time={last_candle_time} "
+        f"(sec_into_bar={init_sec_into_bar:.1f}s)",
         flush=True,
     )
     sys.stdout.flush()
@@ -92,7 +118,10 @@ async def squeeze_12h_loop():
                     now_srv_ms = int(time.time() * 1000) + clock_offset_ms
                     sec_into_bar = (now_srv_ms / 1000.0) - current_bucket_sec
 
-                ok = await trader_instance.on_candle_closed(expected_open_ms=target_closed_sec * 1000)
+                ok = await trader_instance.on_candle_closed(
+                    expected_open_ms=target_closed_sec * 1000,
+                    sec_into_bar=sec_into_bar,
+                )
                 if ok:
                     last_candle_time = max(last_candle_time, target_closed_sec)
                 elif sec_into_bar <= max_retry_age:
@@ -125,5 +154,4 @@ async def squeeze_12h_loop():
             break
         except Exception as e:
             print(f"[SQUEEZE 12H] Loop error: {e}. Retrying in 5s...", flush=True)
-            await trader_instance.exchange.reset_session()
             await asyncio.sleep(5.0)

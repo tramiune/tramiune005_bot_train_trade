@@ -80,6 +80,8 @@ async def health():
         "excluded_coins": sorted(EXCLUDED_LIVE_COINS),
         "nick1_keys": trader_instance.exchange.has_credentials,
         "nick2_keys": mirror_trader.exchange.has_credentials,
+        "nick1_hedge_mode": trader_instance.exchange.is_hedge_mode,
+        "nick2_hedge_mode": mirror_trader.exchange.is_hedge_mode,
     }
 
 
@@ -95,16 +97,24 @@ async def get_status(db: Session = Depends(get_db)):
 
     if trader_instance.exchange.has_credentials:
         try:
-            t1, f1 = await trader_instance.exchange.get_balance_details("USDT")
-            p1 = await trader_instance.exchange.get_all_tradable_positions()
+            t1, f1 = await asyncio.wait_for(
+                trader_instance.exchange.get_balance_details("USDT", allow_reset=False), timeout=8.0
+            )
+            p1 = await asyncio.wait_for(
+                trader_instance.exchange.get_all_tradable_positions(allow_reset=False), timeout=8.0
+            )
             bal1 = {"total": round(t1, 2), "free": round(f1, 2), "positions": p1}
         except Exception as e:
             bal1["error"] = str(e)
 
     if mirror_trader.exchange.has_credentials:
         try:
-            t2, f2 = await mirror_trader.exchange.get_balance_details("USDT")
-            p2 = await mirror_trader.exchange.get_all_tradable_positions()
+            t2, f2 = await asyncio.wait_for(
+                mirror_trader.exchange.get_balance_details("USDT", allow_reset=False), timeout=8.0
+            )
+            p2 = await asyncio.wait_for(
+                mirror_trader.exchange.get_all_tradable_positions(allow_reset=False), timeout=8.0
+            )
             bal2.update({"total": round(t2, 2), "free": round(f2, 2), "positions": p2})
         except Exception as e:
             bal2["error"] = str(e)

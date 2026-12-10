@@ -35,15 +35,22 @@ class SqueezeBinanceFutures:
         self.is_hedge_mode: Optional[bool] = None
         self.last_error: Optional[str] = None
         self._last_reset_ts: float = 0.0
+        self._last_pub_reset_ts: float = 0.0
+        self._reset_lock = asyncio.Lock()
+        self._pub_reset_lock = asyncio.Lock()
+        self._markets_lock = asyncio.Lock()
         self._markets_loaded: bool = False
         self._id_to_ccxt: Dict[str, str] = {}
-        self.exchange = self._build_exchange()
+        self.exchange = self._build_exchange(with_auth=True)
+        # Dedicated public-only client for 12H klines / mark prices / clock sync so a
+        # transient public timeout NEVER resets or wipes markets on the live trading client!
+        self.public_exchange = self._build_exchange(with_auth=False)
 
     @property
     def has_credentials(self) -> bool:
         return bool(self.api_key and self.secret_key)
 
-    def _build_exchange(self):
+    def _build_exchange(self, with_auth: bool = True):
         cfg = {
             "timeout": 12000,
             "enableRateLimit": True,
@@ -53,43 +60,60 @@ class SqueezeBinanceFutures:
                 "fetchCurrencies": False,
             },
         }
-        if self.has_credentials:
+        if with_auth and self.has_credentials:
             cfg["apiKey"] = self.api_key
             cfg["secret"] = self.secret_key
         return ccxt_async.binance(cfg)
 
     async def reset_session(self):
-        now = time.time()
-        if now - self._last_reset_ts < 5.0:
-            return
-        self._last_reset_ts = now
-        old = self.exchange
-        self._markets_loaded = False
-        self._id_to_ccxt = {}
-        self.exchange = self._build_exchange()
-        if old:
+        async with self._reset_lock:
+            now = time.time()
+            if now - self._last_reset_ts < 5.0:
+                return
+            self._last_reset_ts = now
+            old = self.exchange
+            self._markets_loaded = False
+            self._id_to_ccxt = {}
+            self.exchange = self._build_exchange(with_auth=True)
+            if old:
+                try:
+                    await asyncio.wait_for(old.close(), timeout=3.0)
+                except Exception:
+                    pass
+
+    async def reset_public_session(self):
+        async with self._pub_reset_lock:
+            now = time.time()
+            if now - self._last_pub_reset_ts < 5.0:
+                return
+            self._last_pub_reset_ts = now
+            old = self.public_exchange
+            self.public_exchange = self._build_exchange(with_auth=False)
+            if old:
+                try:
+                    await asyncio.wait_for(old.close(), timeout=3.0)
+                except Exception:
+                    pass
+
+    async def close(self):
+        for ex_obj in (self.exchange, self.public_exchange):
             try:
-                await asyncio.wait_for(old.close(), timeout=3.0)
+                await ex_obj.close()
             except Exception:
                 pass
 
-    async def close(self):
-        try:
-            await self.exchange.close()
-        except Exception:
-            pass
-
     async def load_markets(self, force: bool = False):
-        if not self._markets_loaded or force or not self.exchange.markets:
-            await self.exchange.load_markets(force)
-            id_map: Dict[str, str] = {}
-            for sym_ccxt, m in (self.exchange.markets or {}).items():
-                if m.get("linear") and m.get("swap"):
-                    mid = str(m.get("id") or "").upper()
-                    if mid:
-                        id_map[mid] = sym_ccxt
-            self._id_to_ccxt = id_map
-            self._markets_loaded = True
+        async with self._markets_lock:
+            if not self._markets_loaded or force or not self.exchange.markets:
+                await self.exchange.load_markets(force)
+                id_map: Dict[str, str] = {}
+                for sym_ccxt, m in (self.exchange.markets or {}).items():
+                    if m.get("linear") and m.get("swap"):
+                        mid = str(m.get("id") or "").upper()
+                        if mid:
+                            id_map[mid] = sym_ccxt
+                self._id_to_ccxt = id_map
+                self._markets_loaded = True
 
     def resolve_ccxt_symbol(self, symbol_raw: str) -> str:
         """Map raw Binance symbol e.g. '1000SHIBUSDT' -> CCXT linear swap symbol e.g. '1000SHIB/USDT:USDT'."""
@@ -128,29 +152,50 @@ class SqueezeBinanceFutures:
         return min_amt, max(5.0, min_cost)
 
     async def ensure_hedge_mode_known(self):
-        if self.is_hedge_mode is None and self.has_credentials:
+        """Verify Hedge vs One-Way Mode with 3x retry.
+        NEVER silently defaults to False on transient API error (would break 100% of orders on Hedge accounts!).
+        """
+        if self.is_hedge_mode is not None or not self.has_credentials:
+            return
+        last_err: Optional[Exception] = None
+        for attempt in range(1, 4):
             try:
                 res = await self.exchange.fapiPrivateGetPositionSideDual()
-                self.is_hedge_mode = bool(res.get("dualSidePosition", False))
-            except Exception:
-                self.is_hedge_mode = False
+                if not isinstance(res, dict) or "dualSidePosition" not in res:
+                    raise RuntimeError(f"Unexpected positionSide/dual response: {res}")
+                val = res.get("dualSidePosition")
+                if isinstance(val, str):
+                    self.is_hedge_mode = val.lower() == "true"
+                else:
+                    self.is_hedge_mode = bool(val)
+                return
+            except Exception as e:
+                last_err = e
+                print(
+                    f"[SQUEEZE Exchange] ensure_hedge_mode_known attempt {attempt}/3 failed: {e}",
+                    flush=True,
+                )
+                if attempt < 3:
+                    await asyncio.sleep(0.4 * attempt)
+        # Leave self.is_hedge_mode = None so next call retries; refuse to guess!
+        raise RuntimeError(f"Không xác minh được chế độ Hedge Mode Binance sau 3 lần thử: {last_err}")
 
     async def fetch_server_time_ms(self) -> int:
-        srv = await self.exchange.fapiPublicGetTime()
+        srv = await self.public_exchange.fapiPublicGetTime()
         return int(srv.get("serverTime", int(time.time() * 1000)))
 
     async def fetch_12h_klines_raw(self, symbol_raw: str, limit: int = 200) -> List[list]:
         """Fetch raw Binance USD-M Futures 12H klines INCLUDING native field[9] taker_buy_base_asset_volume.
-        Read-only; allowed for all SCAN_30_COINS.
+        Read-only; allowed for all SCAN_30_COINS. Uses isolated public_exchange!
         """
         sym_up = str(symbol_raw).upper().strip()
         params = {"symbol": sym_up, "interval": "12h", "limit": int(limit)}
         for attempt in range(3):
             try:
-                return await self.exchange.fapiPublicGetKlines(params)
+                return await self.public_exchange.fapiPublicGetKlines(params)
             except (ccxt_async.RequestTimeout, ccxt_async.NetworkError, asyncio.TimeoutError):
                 if attempt == 0:
-                    await self.reset_session()
+                    await self.reset_public_session()
                 await asyncio.sleep(0.4 * (attempt + 1))
             except Exception:
                 if attempt == 2:
@@ -160,7 +205,7 @@ class SqueezeBinanceFutures:
 
     async def fetch_mark_price(self, symbol_raw: str) -> Optional[float]:
         try:
-            res = await self.exchange.fapiPublicGetPremiumIndex({"symbol": str(symbol_raw).upper()})
+            res = await self.public_exchange.fapiPublicGetPremiumIndex({"symbol": str(symbol_raw).upper()})
             return float(res["markPrice"]) if res and "markPrice" in res else None
         except Exception:
             return None
@@ -168,7 +213,7 @@ class SqueezeBinanceFutures:
     async def fetch_all_mark_prices(self) -> Dict[str, float]:
         """Single lightweight call fetching mark prices for all futures symbols."""
         try:
-            res = await self.exchange.fapiPublicGetPremiumIndex()
+            res = await self.public_exchange.fapiPublicGetPremiumIndex()
             out = {}
             for item in res or []:
                 s = str(item.get("symbol") or "").upper()
@@ -179,12 +224,14 @@ class SqueezeBinanceFutures:
         except Exception:
             return {}
 
-    async def get_balance_details(self, coin: str = "USDT") -> Tuple[float, float]:
+    async def get_balance_details(self, coin: str = "USDT", allow_reset: bool = True) -> Tuple[float, float]:
         if not self.has_credentials:
             return 0.0, 0.0
         try:
             bal = await self.exchange.fetch_balance()
         except (ccxt_async.RequestTimeout, ccxt_async.NetworkError, asyncio.TimeoutError):
+            if not allow_reset:
+                raise
             await self.reset_session()
             bal = await self.exchange.fetch_balance()
         coin_data = bal.get(coin, {}) if isinstance(bal, dict) else {}
@@ -221,54 +268,78 @@ class SqueezeBinanceFutures:
             {"floor": 1000000.0, "cap": 5000000.0, "max_lev": 10},
         ]
 
-    async def get_all_tradable_positions(self) -> Dict[str, Dict]:
-        """Return live open positions strictly filtered to TRADABLE_27_SET (NEVER returns SOL/LINK/XRP!)."""
+    async def get_all_tradable_positions_by_leg(self, allow_reset: bool = True) -> Dict[Tuple[str, str], Dict]:
+        """Return live open positions keyed by (symbol, side) strictly filtered to TRADABLE_27_SET.
+        Hedge-mode safe: preserves BOTH LONG and SHORT legs if they ever coexist on the same coin!
+        NEVER returns SOLUSDT, LINKUSDT, or XRPUSDT.
+        """
         if not self.has_credentials:
             return {}
         try:
             positions = await self.exchange.fapiPrivateV2GetPositionRisk()
         except (ccxt_async.RequestTimeout, ccxt_async.NetworkError, asyncio.TimeoutError):
+            if not allow_reset:
+                raise
             await self.reset_session()
             positions = await self.exchange.fapiPrivateV2GetPositionRisk()
-        out: Dict[str, Dict] = {}
+        out: Dict[Tuple[str, str], Dict] = {}
         for p in positions or []:
             sym = str(p.get("symbol") or "").upper()
             if sym not in TRADABLE_27_SET or sym in EXCLUDED_LIVE_COINS:
                 continue
             amt = float(p.get("positionAmt") or 0.0)
             if abs(amt) > 0:
-                out[sym] = {
+                leg_side = "LONG" if amt > 0 else "SHORT"
+                out[(sym, leg_side)] = {
                     "symbol": sym,
-                    "side": "LONG" if amt > 0 else "SHORT",
+                    "side": leg_side,
                     "amount": abs(amt),
                     "entry_price": float(p.get("entryPrice") or 0.0),
                     "mark_price": float(p.get("markPrice") or 0.0),
                     "unrealized_pnl": float(p.get("unRealizedProfit") or 0.0),
-                    "position_side": p.get("positionSide", "BOTH"),
+                    "position_side": str(p.get("positionSide") or "BOTH").upper(),
                 }
         return out
 
-    async def get_symbol_position(self, symbol_raw: str) -> Optional[Dict]:
+    async def get_all_tradable_positions(self, allow_reset: bool = True) -> Dict[str, Dict]:
+        """JSON-safe view of live open positions strictly filtered to TRADABLE_27_SET."""
+        by_leg = await self.get_all_tradable_positions_by_leg(allow_reset=allow_reset)
+        out: Dict[str, Dict] = {}
+        for (sym, leg_side), pos in by_leg.items():
+            key = sym if sym not in out else f"{sym}_{leg_side}"
+            out[key] = pos
+        return out
+
+    async def get_symbol_position(
+        self, symbol_raw: str, side: Optional[str] = None, allow_reset: bool = True
+    ) -> Optional[Dict]:
+        """Inspect open position for ONE whitelisted symbol, optionally restricted to a specific leg ('LONG'/'SHORT')."""
         sym = assert_tradable_symbol(symbol_raw)
         if not self.has_credentials:
             return None
+        side_up = side.upper() if side else None
         try:
             positions = await self.exchange.fapiPrivateV2GetPositionRisk({"symbol": sym})
         except (ccxt_async.RequestTimeout, ccxt_async.NetworkError, asyncio.TimeoutError):
+            if not allow_reset:
+                raise
             await self.reset_session()
             positions = await self.exchange.fapiPrivateV2GetPositionRisk({"symbol": sym})
         for p in positions or []:
             if str(p.get("symbol") or "").upper() == sym:
                 amt = float(p.get("positionAmt") or 0.0)
                 if abs(amt) > 0:
+                    leg_side = "LONG" if amt > 0 else "SHORT"
+                    if side_up and leg_side != side_up:
+                        continue
                     return {
                         "symbol": sym,
-                        "side": "LONG" if amt > 0 else "SHORT",
+                        "side": leg_side,
                         "amount": abs(amt),
                         "entry_price": float(p.get("entryPrice") or 0.0),
                         "mark_price": float(p.get("markPrice") or 0.0),
                         "unrealized_pnl": float(p.get("unRealizedProfit") or 0.0),
-                        "position_side": p.get("positionSide", "BOTH"),
+                        "position_side": str(p.get("positionSide") or "BOTH").upper(),
                     }
         return None
 
@@ -295,11 +366,33 @@ class SqueezeBinanceFutures:
         out["ok"] = std_ok and algo_ok
         return out
 
-    async def cancel_symbol_orders(self, symbol_raw: str):
-        """Cancel ALL standard & algo open orders strictly for ONE whitelisted symbol ONLY."""
+    async def cancel_symbol_orders(self, symbol_raw: str, side: Optional[str] = None):
+        """Cancel standard & algo open orders strictly for ONE whitelisted symbol.
+        In Hedge Mode, if `side` ('LONG'/'SHORT') is provided, cancels ONLY orders belonging
+        to that `positionSide` leg so an opposite leg's SL/TP is NEVER touched!
+        """
         sym = assert_tradable_symbol(symbol_raw)
         if not self.has_credentials:
             return
+        side_up = side.upper() if side else None
+        if side_up and self.is_hedge_mode:
+            ords = await self.get_symbol_open_orders(sym)
+            for o in ords.get("standard", []):
+                ps = str(o.get("positionSide") or "BOTH").upper()
+                if ps in (side_up, "BOTH") and o.get("orderId") is not None:
+                    try:
+                        await self.exchange.fapiPrivateDeleteOrder({"symbol": sym, "orderId": o["orderId"]})
+                    except Exception as e:
+                        print(f"[SQUEEZE Exchange] cancel std order ({sym} {side_up} id={o.get('orderId')}) note: {e}", flush=True)
+            for o in ords.get("algo", []):
+                ps = str(o.get("positionSide") or "BOTH").upper()
+                if ps in (side_up, "BOTH") and o.get("algoId") is not None:
+                    try:
+                        await self.exchange.fapiPrivateDeleteAlgoOrder({"symbol": sym, "algoId": o["algoId"]})
+                    except Exception as e:
+                        print(f"[SQUEEZE Exchange] cancel algo order ({sym} {side_up} id={o.get('algoId')}) note: {e}", flush=True)
+            return
+
         try:
             await self.exchange.fapiPrivateDeleteAllOpenOrders({"symbol": sym})
         except Exception as e:
@@ -309,27 +402,47 @@ class SqueezeBinanceFutures:
         except Exception as e:
             print(f"[SQUEEZE Exchange] cancel algo orders ({sym}) note: {e}", flush=True)
 
-    async def close_symbol_position(self, symbol_raw: str) -> Optional[float]:
-        """Cancel resting orders and close any open position strictly for ONE whitelisted symbol via MARKET."""
+    async def close_symbol_position(self, symbol_raw: str, side: Optional[str] = None) -> Optional[float]:
+        """Cancel resting orders and close any open position strictly for ONE whitelisted symbol (and leg if given) via MARKET."""
         sym = assert_tradable_symbol(symbol_raw)
         if not self.has_credentials:
             return None
         await self.load_markets()
         await self.ensure_hedge_mode_known()
-        await self.cancel_symbol_orders(sym)
-        pos = await self.get_symbol_position(sym)
+        await self.cancel_symbol_orders(sym, side=side)
+        pos = await self.get_symbol_position(sym, side=side, allow_reset=False)
         if not pos:
             return None
+        await self.load_markets()
         ccxt_sym = self.resolve_ccxt_symbol(sym)
         close_side = "sell" if pos["side"] == "LONG" else "buy"
         close_amt = float(self.exchange.amount_to_precision(ccxt_sym, pos["amount"]))
         params = {}
         if self.is_hedge_mode:
-            params["positionSide"] = pos["position_side"]
+            params["positionSide"] = pos["position_side"] if pos["position_side"] in ("LONG", "SHORT") else pos["side"]
         else:
             params["reduceOnly"] = True
         order = await self.exchange.create_order(ccxt_sym, "market", close_side, close_amt, params=params)
         return float(order.get("average") or order.get("price") or pos["mark_price"] or 0.0)
+
+    async def _emergency_close_leg(self, sym: str, side: str) -> Tuple[bool, str]:
+        """Best-effort 3x-retry emergency close for ONE (sym, side) leg if SL could not be confirmed."""
+        last_em_err: Optional[Exception] = None
+        for attempt in range(1, 4):
+            try:
+                px = await self.close_symbol_position(sym, side=side)
+                if px is not None:
+                    return True, f"đã TỰ ĐÓNG khẩn vị thế {sym} ({side}) @ {px}"
+                return True, f"không còn vị thế {sym} ({side}) mở trên sàn (đã dọn lệnh chờ)"
+            except Exception as e_em:
+                last_em_err = e_em
+                print(
+                    f"[SQUEEZE Exchange] CRITICAL {sym} ({side}) emergency close attempt {attempt}/3 failed: {e_em}",
+                    flush=True,
+                )
+                if attempt < 3:
+                    await asyncio.sleep(0.5 * attempt)
+        return False, f"KHẨN CẤP: LỖI TỰ ĐÓNG {sym} ({side}) ({last_em_err}) — CẦN KIỂM TRA SÀN NGAY!"
 
     async def place_conditional_order(
         self, symbol_raw: str, order_type: str, side: str, amount: float, stop_price: float
@@ -358,6 +471,7 @@ class SqueezeBinanceFutures:
                         raw_trig = fmt_stop
                     elif side == "SHORT" and raw_trig >= mark_now * 0.999:
                         raw_trig = fmt_stop
+                await self.load_markets()
                 fmt_trig = float(self.exchange.price_to_precision(ccxt_sym, raw_trig))
                 params = {"stopPrice": fmt_trig}
                 if self.is_hedge_mode:
@@ -396,7 +510,8 @@ class SqueezeBinanceFutures:
         """Execute ONE whitelisted 27-coin live trade on Binance USD-M Futures:
         1) MARKET entry (verified optimal vs Limit which had adverse selection).
         2) Hard STOP_MARKET SL at fill * (1 -/+ sl_pct), retried 3x;
-           if all 3 fail -> IMMEDIATELY emergency-closes ONLY this symbol (never leaves naked position!).
+           ANY exception after MARKET submission before SL is confirmed IMMEDIATELY triggers
+           emergency close of ONLY this (symbol, side) leg (never leaves a naked position!).
         3) Hard TAKE_PROFIT (Algo Conditional Limit) at fill * (1 +/- tp_pct), trigger 0.20% ahead,
            retried 3x with auto-fallback to TAKE_PROFIT_MARKET on final attempt.
         """
@@ -406,6 +521,8 @@ class SqueezeBinanceFutures:
             self.last_error = "Chưa cấu hình BINANCE_API_KEY / BINANCE_SECRET_KEY"
             return None
 
+        entry_submitted = False
+        sl_confirmed = False
         try:
             await self.load_markets()
             await self.ensure_hedge_mode_known()
@@ -413,13 +530,14 @@ class SqueezeBinanceFutures:
 
             try:
                 await self.exchange.set_margin_mode("CROSSED", ccxt_sym)
-            except Exception:
-                pass
+            except Exception as e_mm:
+                if "-4046" not in str(e_mm) and "No need to change margin type" not in str(e_mm):
+                    print(f"[SQUEEZE Exchange] {sym} set_margin_mode(CROSSED) note: {e_mm}", flush=True)
 
             lev_used = max(1, int(leverage))
             lev_candidates = []
-            for lv in [lev_used, 25, 20, 15, 10, 5]:
-                if 1 <= lv <= 75 and lv not in lev_candidates:
+            for lv in [lev_used, 25, 20, 15, 10, 5, 3, 1]:
+                if 1 <= lv <= lev_used and lv not in lev_candidates:
                     lev_candidates.append(lv)
             for lv in lev_candidates:
                 try:
@@ -429,6 +547,7 @@ class SqueezeBinanceFutures:
                 except Exception as e_lev:
                     print(f"[SQUEEZE Exchange] {sym} set_leverage({lv}x) warning: {e_lev}", flush=True)
 
+            await self.load_markets()
             formatted_amount = float(self.exchange.amount_to_precision(ccxt_sym, amount))
             min_amt, min_cost = self.get_symbol_limits(sym)
             mark_px = await self.fetch_mark_price(sym) or 0.0
@@ -447,19 +566,21 @@ class SqueezeBinanceFutures:
             if self.is_hedge_mode:
                 entry_params["positionSide"] = side
 
+            entry_submitted = True
             entry_order = await self.exchange.create_order(
                 ccxt_sym, "market", open_side, formatted_amount, params=entry_params
             )
             fill_price = float(entry_order.get("average") or entry_order.get("price") or 0.0)
             if fill_price <= 0:
                 await asyncio.sleep(0.25)
-                pos = await self.get_symbol_position(sym)
+                pos = await self.get_symbol_position(sym, side=side, allow_reset=False)
                 fill_price = pos["entry_price"] if pos else (mark_px or 0.0)
             if fill_price <= 0:
-                await self.close_symbol_position(sym)
-                self.last_error = f"{sym}: Không đọc được giá khớp fill_price -> đã đóng khẩn!"
+                _, em_note = await self._emergency_close_leg(sym, side)
+                self.last_error = f"{sym}: Không đọc được giá khớp fill_price -> {em_note}"
                 return None
 
+            await self.load_markets()
             raw_sl = fill_price * (1.0 - sl_pct) if side == "LONG" else fill_price * (1.0 + sl_pct)
             raw_tp = fill_price * (1.0 + tp_pct) if side == "LONG" else fill_price * (1.0 - tp_pct)
             formatted_sl = float(self.exchange.price_to_precision(ccxt_sym, raw_sl))
@@ -467,7 +588,7 @@ class SqueezeBinanceFutures:
             raw_tp_trig = formatted_tp * (0.998 if side == "LONG" else 1.002)
             formatted_tp_trig = float(self.exchange.price_to_precision(ccxt_sym, raw_tp_trig))
 
-            # 2. Hard STOP_MARKET SL (3 retries; emergency-close ONLY this symbol if all fail!)
+            # 2. Hard STOP_MARKET SL (3 retries; emergency-close ONLY this (symbol, side) leg if all fail!)
             sl_params = {"stopPrice": formatted_sl}
             if self.is_hedge_mode:
                 sl_params["positionSide"] = side
@@ -478,9 +599,11 @@ class SqueezeBinanceFutures:
             sl_err = None
             for attempt in range(1, 4):
                 try:
+                    await self.load_markets()
                     sl_order = await self.exchange.create_order(
                         ccxt_sym, "STOP_MARKET", close_side, formatted_amount, params=sl_params
                     )
+                    sl_confirmed = True
                     break
                 except Exception as e_sl:
                     sl_err = e_sl
@@ -489,11 +612,8 @@ class SqueezeBinanceFutures:
                         await asyncio.sleep(0.4)
 
             if sl_order is None:
-                try:
-                    await self.close_symbol_position(sym)
-                except Exception as e_em:
-                    print(f"[SQUEEZE Exchange] CRITICAL {sym} emergency close error: {e_em}", flush=True)
-                self.last_error = f"{sym}: Không đặt được SL cứng ({sl_err}) -> đã TỰ ĐÓNG khẩn vị thế {sym}!"
+                _, em_note = await self._emergency_close_leg(sym, side)
+                self.last_error = f"{sym}: Không đặt được SL cứng ({sl_err}) -> {em_note}"
                 return None
 
             # 3. Hard TAKE_PROFIT (Algo Conditional Limit at exact +22.5%, trigger 0.20% ahead; fallback MARKET on try 3)
@@ -502,6 +622,7 @@ class SqueezeBinanceFutures:
             tp_type_used = "TAKE_PROFIT (LIMIT)"
             for attempt in range(1, 4):
                 try:
+                    await self.load_markets()
                     tp_params = {"stopPrice": formatted_tp_trig}
                     if self.is_hedge_mode:
                         tp_params["positionSide"] = side
@@ -546,8 +667,14 @@ class SqueezeBinanceFutures:
                 "tp_trigger_price": formatted_tp_trig,
             }
         except Exception as e:
-            self.last_error = f"{sym}: {e}"
-            print(f"[SQUEEZE Exchange] Live execution error ({sym}): {e}", flush=True)
+            if entry_submitted and not sl_confirmed:
+                await asyncio.sleep(0.3)
+                _, em_note = await self._emergency_close_leg(sym, side)
+                self.last_error = f"{sym}: Lỗi sau lệnh MARKET ({e}) -> {em_note}"
+                print(f"[SQUEEZE Exchange] CRITICAL post-entry exception ({sym} {side}): {e} -> {em_note}", flush=True)
+            else:
+                self.last_error = f"{sym}: {e}"
+                print(f"[SQUEEZE Exchange] Live execution error ({sym}): {e}", flush=True)
             return None
 
     async def fetch_closed_trade_summary(self, symbol_raw: str, start_time_ms: int, side: str) -> Dict:
@@ -564,7 +691,7 @@ class SqueezeBinanceFutures:
         if not self.has_credentials:
             return out
         now_ms = int(time.time() * 1000)
-        since = max(0, int(start_time_ms) - 3000)
+        since = max(0, int(start_time_ms) - 15_000)
         ut_since = max(since, now_ms - 6 * 86400 * 1000)
         close_side_upper = "SELL" if side == "LONG" else "BUY"
         pos_side = "LONG" if side == "LONG" else "SHORT"

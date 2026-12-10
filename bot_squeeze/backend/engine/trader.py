@@ -5,6 +5,8 @@ Supports Nick 1 + Mirror Nick 2 independently with atomic SL/TP protection & aut
 """
 import asyncio
 from datetime import datetime, timezone
+import html
+import time
 from typing import Dict, List, Optional, Tuple
 import pandas as pd
 
@@ -34,6 +36,33 @@ HARD_MAX_WAVE_RISK_PCT = 6.0
 HARD_MAX_COIN_RISK_PCT = 3.0
 MARGIN_RESERVE_PCT = 0.20   # Keep >=20% total balance untouched as buffer for SOL/LINK/XRP live bots
 PREFERRED_LEVERAGE = 15     # Efficient margin usage; clamped strictly to live Binance bracket max_lev
+
+
+def _utc_now_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _naive_utc_to_ms(dt: Optional[datetime], fallback_ms: int) -> int:
+    if dt is None:
+        return fallback_ms
+    if dt.tzinfo is None:
+        return int(dt.replace(tzinfo=timezone.utc).timestamp() * 1000)
+    return int(dt.astimezone(timezone.utc).timestamp() * 1000)
+
+
+def _fmt_px(px: Optional[float]) -> str:
+    """Format crypto prices cleanly without scientific notation (e.g. 105,420.50 or 0.008512)."""
+    if px is None:
+        return "0"
+    val = float(px)
+    a = abs(val)
+    if a >= 1000.0:
+        return f"{val:,.2f}"
+    if a >= 1.0:
+        return f"{val:.4f}".rstrip("0").rstrip(".")
+    if a >= 0.01:
+        return f"{val:.5f}".rstrip("0").rstrip(".")
+    return f"{val:.7f}".rstrip("0").rstrip(".")
 
 
 def _raw_klines_to_df(raw: List[list]) -> pd.DataFrame:
@@ -75,6 +104,8 @@ class SqueezeTradingEngine:
             "coins": {},
         }
         self._last_watchdog_ts: float = 0.0
+        self._last_orphan_check_ts: float = 0.0
+        self._orphan_alerted_ts: Dict[Tuple[str, str], float] = {}
         self._ensure_default_settings()
 
     @property
@@ -159,7 +190,10 @@ class SqueezeTradingEngine:
         return None
 
     async def scan_universe_12h(
-        self, expected_open_ms: Optional[int] = None, min_breadth: Optional[int] = None
+        self,
+        expected_open_ms: Optional[int] = None,
+        min_breadth: Optional[int] = None,
+        min_ready: int = 30,
     ) -> Tuple[bool, Dict[str, Dict], Dict]:
         """Scan all 30 coins on closed 12H candles (strictly read-only) and compute wave breadth."""
         s = self.get_settings()
@@ -178,8 +212,9 @@ class SqueezeTradingEngine:
         coin_results = dict(pairs)
         ready_cnt = sum(1 for r in coin_results.values() if r.get("ready"))
 
-        # Require at least 26/30 coins finalized on expected candle before making live wave decision
-        if expected_open_ms is not None and ready_cnt < 26:
+        # Strict tiered readiness: require 30/30 initially so a lagging coin never lowers Breadth!
+        req = max(26, min(len(SCAN_30_COINS), int(min_ready)))
+        if expected_open_ms is not None and ready_cnt < req:
             return False, coin_results, {}
 
         wave_summary = evaluate_universe_wave(coin_results, min_breadth=mb)
@@ -196,7 +231,7 @@ class SqueezeTradingEngine:
         }
         return True, coin_results, wave_summary
 
-    async def on_candle_closed(self, expected_open_ms: int) -> bool:
+    async def on_candle_closed(self, expected_open_ms: int, sec_into_bar: float = 0.0) -> bool:
         """Triggered once every 12H candle close (00:00 UTC / 12:00 UTC = 07:00 VN / 19:00 VN)."""
         if self.last_evaluated_candle_ms == expected_open_ms:
             return True
@@ -212,14 +247,21 @@ class SqueezeTradingEngine:
             except Exception as e:
                 self.mirror_trader.log(f"Cảnh báo manage_open_trades trước quét 12H: {e}", "WARNING")
 
+        # Require 30/30 finalized during first 60s, relaxing to 28/30 (60-180s) and 26/30 (>180s)
+        if sec_into_bar < 60.0:
+            req_ready = 30
+        elif sec_into_bar < 180.0:
+            req_ready = 28
+        else:
+            req_ready = 26
+
         s = self.get_settings()
         ok, coin_results, summary = await self.scan_universe_12h(
-            expected_open_ms=expected_open_ms, min_breadth=s.min_breadth
+            expected_open_ms=expected_open_ms, min_breadth=s.min_breadth, min_ready=req_ready
         )
         if not ok:
             return False
 
-        self.last_evaluated_candle_ms = expected_open_ms
         bar_vn = datetime.fromtimestamp((expected_open_ms + LOOP_INTERVAL_SEC * 1000) / 1000, tz=timezone.utc)
         bar_str = bar_vn.strftime("%Y-%m-%d %H:%M UTC")
         self.log(
@@ -231,9 +273,10 @@ class SqueezeTradingEngine:
 
         waves = summary.get("waves") or []
         if not waves:
+            self.last_evaluated_candle_ms = expected_open_ms
             return True
 
-        # Persist wave record(s)
+        # Persist wave record(s) BEFORE latching last_evaluated_candle_ms so DB error retries cleanly!
         db = SessionLocal()
         try:
             for w in waves:
@@ -251,13 +294,19 @@ class SqueezeTradingEngine:
                         entered_symbols=",".join(w["tradable_symbols"]),
                     ))
             db.commit()
+        except Exception as e_db:
+            db.rollback()
+            self.log(f"Lỗi lưu SqueezeWave vào DB (sẽ thử lại): {e_db}", "ERROR")
+            return False
         finally:
             db.close()
 
         if not s.is_active:
+            self.last_evaluated_candle_ms = expected_open_ms
             self.log("Phát hiện sóng 12H nhưng bot đang TẠM DỪNG (is_active=False) -> chỉ ghi nhận, không vào lệnh.", "WARNING")
             return True
 
+        had_account_exception = False
         for w in waves:
             if not w["tradable_symbols"]:
                 self.log(
@@ -267,21 +316,40 @@ class SqueezeTradingEngine:
                 )
                 continue
 
-            # Fan out in parallel to Nick 1 and Mirror Nick 2 (isolated error handling!)
-            tasks = [self.execute_wave_for_account(w, coin_results, expected_open_ms, s)]
+            # Fan out in parallel to Nick 1 and Mirror Nick 2 (isolated error handling + Telegram alert!)
+            dispatched: List[Tuple[str, asyncio.Future]] = [
+                (self.account_label, self.execute_wave_for_account(w, coin_results, expected_open_ms, s))
+            ]
             if (
                 self.account_id == 1
                 and self.mirror_trader is not None
                 and s.account2_enabled
                 and (s.execution_mode == "PAPER" or self.mirror_trader.exchange.has_credentials)
             ):
-                tasks.append(self.mirror_trader.execute_wave_for_account(w, coin_results, expected_open_ms, s))
+                dispatched.append(
+                    (
+                        self.mirror_trader.account_label,
+                        self.mirror_trader.execute_wave_for_account(w, coin_results, expected_open_ms, s),
+                    )
+                )
 
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            for res in results:
+            results = await asyncio.gather(*[coro for _, coro in dispatched], return_exceptions=True)
+            for (acc_lbl, _), res in zip(dispatched, results):
                 if isinstance(res, Exception):
-                    self.log(f"Lỗi cô lập khi chạy sóng song song 2 Nick: {res}", "ERROR")
+                    had_account_exception = True
+                    err_str = str(res)
+                    self.log(f"Lỗi cô lập khi chạy sóng {w['side']} trên {acc_lbl}: {err_str}", "ERROR")
+                    await send_telegram_message(
+                        f"🚨 <b>[{html.escape(acc_lbl)}] [SQUEEZE 12H] LỖI THỰC THI SÓNG {html.escape(w['side'])}</b>\n"
+                        f"Chi tiết: <code>{html.escape(err_str[:400])}</code>\n"
+                        f"Bot sẽ tự thử lại trong khung 5 phút (tài khoản đã khớp sẽ tự chống trùng lệnh)."
+                    )
 
+        # Only latch last_evaluated_candle_ms if all accounts dispatched without unhandled exceptions!
+        if had_account_exception:
+            return False
+
+        self.last_evaluated_candle_ms = expected_open_ms
         return True
 
     async def execute_wave_for_account(
@@ -332,7 +400,7 @@ class SqueezeTradingEngine:
                 )
                 return
 
-            # 2. Check live Binance positions (strictly TRADABLE_27!) to avoid stacking on any coin
+            # 2. Check live Binance positions (strictly TRADABLE_27!) with 3x retry on pre-order fetches
             live_pos_syms = set()
             total_bal = float(settings.paper_balance_usd or 2500.0)
             free_bal = total_bal
@@ -340,11 +408,26 @@ class SqueezeTradingEngine:
                 if not self.exchange.has_credentials:
                     self.log("Chưa có Binance API Key -> không thể vào lệnh LIVE.", "ERROR")
                     return
-                await self.exchange.load_markets()
-                await self.exchange.ensure_hedge_mode_known()
-                live_pos = await self.exchange.get_all_tradable_positions()
-                live_pos_syms = set(live_pos.keys())
-                total_bal, free_bal = await self.exchange.get_balance_details("USDT")
+                last_pre_err: Optional[Exception] = None
+                for pre_attempt in range(1, 4):
+                    try:
+                        await self.exchange.load_markets()
+                        await self.exchange.ensure_hedge_mode_known()
+                        live_pos_by_leg = await self.exchange.get_all_tradable_positions_by_leg()
+                        live_pos_syms = {sym for (sym, _leg) in live_pos_by_leg.keys()}
+                        total_bal, free_bal = await self.exchange.get_balance_details("USDT")
+                        last_pre_err = None
+                        break
+                    except Exception as e_pre:
+                        last_pre_err = e_pre
+                        self.log(
+                            f"Lỗi tải trạng thái sàn trước sóng {side} (lần {pre_attempt}/3): {e_pre}",
+                            "WARNING",
+                        )
+                        if pre_attempt < 3:
+                            await asyncio.sleep(1.0 * pre_attempt)
+                if last_pre_err is not None:
+                    raise last_pre_err
 
             # Filter eligible coins strictly within TRADABLE_27_SET
             eligible: List[str] = []
@@ -370,7 +453,7 @@ class SqueezeTradingEngine:
             usable_free_margin = max(0.0, free_bal - total_bal * MARGIN_RESERVE_PCT) if mode == "LIVE" else free_bal
             if mode == "LIVE" and usable_free_margin < 5.0:
                 msg = (
-                    f"⚠️ <b>{self.tag} [SQUEEZE 12H] TẠM BỎ QUA SÓNG {side} (THIẾU KÝ QUỸ ĐỆM)</b>\n"
+                    f"⚠️ <b>{html.escape(self.tag)} [SQUEEZE 12H] TẠM BỎ QUA SÓNG {html.escape(side)} (THIẾU KÝ QUỸ ĐỆM)</b>\n"
                     f"Free Margin: ${free_bal:.2f} / Total: ${total_bal:.2f} (cần chừa tối thiểu 20% cho SOL/LINK/XRP)."
                 )
                 self.log(f"Bỏ qua sóng {side}: Free Margin ${free_bal:.2f} không đủ quỹ đệm 20%.", "WARNING")
@@ -405,12 +488,15 @@ class SqueezeTradingEngine:
                     max_notional_by_margin = usable_free_margin * chosen_lev * 0.90
                     if coin_notional > max_notional_by_margin:
                         coin_notional = max_notional_by_margin
+                    await self.exchange.load_markets()
                     min_amt, min_cost = self.exchange.get_symbol_limits(sym)
                     if coin_notional < max(5.5, min_cost * 1.05):
-                        failed_lines.append(f"{sym}: Notional ${coin_notional:.1f} < sàn tối thiểu ${min_cost:.1f}")
+                        failed_lines.append(f"{sym}: Notional ${coin_notional:.1f} nhỏ hơn sàn tối thiểu ${min_cost:.1f}")
                         continue
 
                 qty = coin_notional / ref_px
+                # Stamp entry_time BEFORE sending MARKET order so fill lookup window never misses entry fills!
+                entry_started_at = _utc_now_naive()
 
                 if mode == "PAPER":
                     fill_px = ref_px
@@ -457,7 +543,7 @@ class SqueezeTradingEngine:
                         wave_candle_ms=candle_open_ms,
                         symbol=sym,
                         side=side,
-                        entry_time=datetime.utcnow(),
+                        entry_time=entry_started_at,
                         entry_price=res["fill_price"],
                         size=res["amount"],
                         notional_usd=actual_notional,
@@ -480,20 +566,22 @@ class SqueezeTradingEngine:
 
                 tp_flag = "" if res.get("tp_placed") else " ⚠️(Chờ Watchdog bù TP)"
                 opened_lines.append(
-                    f"• <b>{sym}</b> @ <code>{res['fill_price']:.5g}</code> | SL <code>{res['sl_price']:.5g}</code> | "
-                    f"TP <code>{res['tp_price']:.5g}</code> | Notional ${actual_notional:,.0f} ({res['leverage']}x, Risk {actual_risk_pct:.2f}%) "
+                    f"• <b>{html.escape(sym)}</b> @ <code>{_fmt_px(res['fill_price'])}</code> | "
+                    f"SL <code>{_fmt_px(res['sl_price'])}</code> | TP <code>{_fmt_px(res['tp_price'])}</code> | "
+                    f"Notional ${actual_notional:,.0f} ({res['leverage']}x, Risk {actual_risk_pct:.2f}%) "
                     f"[Vol {det.get('vrat', 0):.1f}x, TBR {det.get('tbr_pct', 0):.1f}%]{tp_flag}"
                 )
                 self.log(
-                    f"🚀 ĐÃ MỞ [{mode}] {side} {sym} @ {res['fill_price']} | SL {res['sl_price']} | TP {res['tp_price']} "
+                    f"🚀 ĐÃ MỞ [{mode}] {side} {sym} @ {_fmt_px(res['fill_price'])} | "
+                    f"SL {_fmt_px(res['sl_price'])} | TP {_fmt_px(res['tp_price'])} "
                     f"| Notional ${actual_notional:,.1f} ({res['leverage']}x, Risk {actual_risk_pct:.2f}%)"
                 )
 
             if opened_lines or failed_lines:
                 icon = "🟢" if side == "LONG" else "🔴"
                 body = (
-                    f"{icon} <b>{self.tag} [SQUEEZE 12H — {mode}] KÍCH HOẠT SÓNG {side}</b>\n"
-                    f"<b>Breadth vĩ mô (30 coin):</b> {wave['raw_breadth']} coin ({', '.join(wave['raw_symbols'])})\n"
+                    f"{icon} <b>{html.escape(self.tag)} [SQUEEZE 12H — {html.escape(mode)}] KÍCH HOẠT SÓNG {html.escape(side)}</b>\n"
+                    f"<b>Breadth vĩ mô (30 coin):</b> {wave['raw_breadth']} coin ({html.escape(', '.join(wave['raw_symbols']))})\n"
                     f"<b>Ngân sách sóng:</b> {wave_risk_pct:.1f}% chia đều {len(eligible)} mã (trần {max_coin_risk:.1f}%/mã) | "
                     f"<b>SL/TP:</b> -{sl_pct*100:.1f}% / +{tp_pct*100:.1f}% (RR 1:{tp_pct/sl_pct:.0f})\n"
                     f"<b>Số dư tổng:</b> ${total_bal:,.2f} (Free trước lệnh: ${free_bal:,.2f})\n\n"
@@ -501,184 +589,359 @@ class SqueezeTradingEngine:
                 if opened_lines:
                     body += "<b>✅ Lệnh đã khớp:</b>\n" + "\n".join(opened_lines) + "\n"
                 if failed_lines:
-                    body += "\n<b>⚠️ Bỏ qua / Lỗi:</b>\n" + "\n".join(f"• {x}" for x in failed_lines)
+                    body += "\n<b>⚠️ Bỏ qua / Lỗi:</b>\n" + "\n".join(f"• {html.escape(str(x))}" for x in failed_lines)
                 await send_telegram_message(body)
 
     async def manage_open_trades(self):
         """Sync open positions against Binance, close settled trades with exact PnL/fees/funding,
-        and auto-heal any missing SL/TP strictly for TRADABLE_27 symbols."""
-        db = SessionLocal()
-        try:
-            open_trades = db.query(SqueezeTrade).filter(
-                SqueezeTrade.account_id == self.account_id,
-                SqueezeTrade.status == "OPEN",
-            ).all()
-            if not open_trades:
-                return
-            s = db.query(SqueezeSettings).first()
-            if not s:
-                return
+        auto-heal any missing SL/TP strictly for TRADABLE_27 symbols, and run a 60s orphan-position
+        watchdog even when DB open_trades is empty.
+        """
+        async with self._exec_lock:
+            # 1. Read lightweight snapshot from DB (NEVER hold DB session open across network awaits!)
+            db = SessionLocal()
+            try:
+                open_rows = db.query(SqueezeTrade).filter(
+                    SqueezeTrade.account_id == self.account_id,
+                    SqueezeTrade.status == "OPEN",
+                ).all()
+                snapshots = [
+                    {
+                        "id": t.id,
+                        "mode": (t.mode or "LIVE").upper(),
+                        "symbol": t.symbol,
+                        "side": t.side,
+                        "entry_time": t.entry_time,
+                        "entry_price": float(t.entry_price or 0.0),
+                        "size": float(t.size or 0.0),
+                        "notional_usd": float(t.notional_usd or 0.0),
+                        "stop_loss": float(t.stop_loss or 0.0),
+                        "take_profit": float(t.take_profit or 0.0),
+                    }
+                    for t in open_rows
+                ]
+            finally:
+                db.close()
 
-            live_trades = [t for t in open_trades if (t.mode or "LIVE").upper() == "LIVE"]
-            paper_trades = [t for t in open_trades if (t.mode or "LIVE").upper() == "PAPER"]
+            live_trades = [t for t in snapshots if t["mode"] == "LIVE"]
+            paper_trades = [t for t in snapshots if t["mode"] == "PAPER"]
+            now_ts = time.time()
+            run_watchdog = (now_ts - self._last_watchdog_ts) >= 55.0
+            run_orphan_check = (now_ts - self._last_orphan_check_ts) >= 60.0
 
-            # --- A. Manage LIVE trades ---
-            if live_trades and self.exchange.has_credentials:
-                live_pos_map = await self.exchange.get_all_tradable_positions()
-                now_ts = datetime.utcnow().timestamp()
-                run_watchdog = (now_ts - self._last_watchdog_ts) >= 55.0
-                if run_watchdog:
-                    self._last_watchdog_ts = now_ts
+            # --- A. Manage LIVE trades + 60s Orphan-Position Watchdog ---
+            if self.exchange.has_credentials and (live_trades or run_orphan_check):
+                live_pos_by_leg = await self.exchange.get_all_tradable_positions_by_leg()
 
-                for tr in live_trades:
-                    sym = assert_tradable_symbol(tr.symbol)
-                    pos = live_pos_map.get(sym)
-                    age_sec = (datetime.utcnow() - tr.entry_time).total_seconds() if tr.entry_time else 999.0
+                if run_orphan_check:
+                    self._last_orphan_check_ts = now_ts
+                    tracked_live_legs = {(t["symbol"], t["side"]) for t in live_trades}
+                    for (o_sym, o_side), o_pos in live_pos_by_leg.items():
+                        if (o_sym, o_side) not in tracked_live_legs:
+                            last_al = self._orphan_alerted_ts.get((o_sym, o_side), 0.0)
+                            if now_ts - last_al >= 600.0:
+                                self._orphan_alerted_ts[(o_sym, o_side)] = now_ts
+                                self.log(
+                                    f"🚨 PHÁT HIỆN VỊ THẾ MỒ CÔI / NGOÀI DB: {o_sym} ({o_side}) "
+                                    f"qty={o_pos['amount']} @ {_fmt_px(o_pos['entry_price'])} "
+                                    f"(uPnL {o_pos['unrealized_pnl']:+.2f} USDT)!",
+                                    "ERROR",
+                                )
+                                await send_telegram_message(
+                                    f"🚨 <b>{html.escape(self.tag)} [SQUEEZE 12H] CẢNH BÁO VỊ THẾ CHƯA GHI NHẬN TRONG DB</b>\n"
+                                    f"<b>Coin:</b> <b>{html.escape(o_sym)}</b> ({html.escape(o_side)})\n"
+                                    f"<b>Khối lượng:</b> <code>{o_pos['amount']}</code> @ <code>{_fmt_px(o_pos['entry_price'])}</code>\n"
+                                    f"<b>uPnL hiện tại:</b> {o_pos['unrealized_pnl']:+.2f} USDT\n"
+                                    f"Hãy kiểm tra ngay trên Binance (nếu không phải bạn mở tay, hãy kiểm tra SL/TP!)."
+                                )
+                    # Clean resolved legs from alert throttle cache
+                    for leg_k in list(self._orphan_alerted_ts.keys()):
+                        if leg_k not in live_pos_by_leg:
+                            self._orphan_alerted_ts.pop(leg_k, None)
 
-                    if pos is None:
-                        # Double-check once if trade is very fresh (< 20s) to avoid API race
-                        if age_sec < 20.0:
-                            continue
-                        recheck = await self.exchange.get_symbol_position(sym)
-                        if recheck is not None:
-                            continue
+                if live_trades:
+                    if self.exchange.is_hedge_mode is None:
+                        try:
+                            await self.exchange.ensure_hedge_mode_known()
+                        except Exception as e_hm:
+                            self.log(f"Cảnh báo xác minh Hedge Mode trong manage_open_trades: {e_hm}", "WARNING")
+                    if run_watchdog:
+                        self._last_watchdog_ts = now_ts
 
-                        # Position is truly closed on Binance -> clean up any orphan orders on THIS symbol only
-                        await self.exchange.cancel_symbol_orders(sym)
-                        entry_ms = int(tr.entry_time.replace(tzinfo=timezone.utc).timestamp() * 1000) if tr.entry_time else int(now_ts * 1000) - 86400_000
-                        summary = await self.exchange.fetch_closed_trade_summary(sym, entry_ms, tr.side)
-                        exit_px = summary["exit_price"] or (await self.exchange.fetch_mark_price(sym)) or tr.entry_price
-                        net_pnl = summary["net_pnl"]
-                        fees_fund = summary["commission"] + summary["funding_fee"]
-                        if not summary["has_fills"] and tr.size and tr.entry_price:
-                            sgn = 1.0 if tr.side == "LONG" else -1.0
-                            net_pnl = sgn * (exit_px - tr.entry_price) * tr.size
+                    for tr in live_trades:
+                        sym = assert_tradable_symbol(tr["symbol"])
+                        tr_side = tr["side"]
+                        pos = live_pos_by_leg.get((sym, tr_side))
+                        entry_ms = _naive_utc_to_ms(tr["entry_time"], int(now_ts * 1000) - 86400_000)
+                        age_sec = max(0.0, now_ts - (entry_ms / 1000.0))
 
-                        risk_usd = abs(tr.entry_price - tr.stop_loss) * tr.size if (tr.entry_price and tr.stop_loss and tr.size) else 0.0
-                        r_mult = (net_pnl / risk_usd) if risk_usd > 0 else 0.0
-                        if net_pnl > 0 and abs(exit_px - tr.take_profit) / max(1e-9, tr.entry_price) < 0.02:
-                            reason = "TP"
-                        elif net_pnl < 0:
-                            reason = "SL"
-                        else:
-                            reason = "CLOSED"
+                        if pos is None:
+                            # Double-check once if trade is very fresh (< 20s) to avoid API race
+                            if age_sec < 20.0:
+                                continue
+                            recheck = await self.exchange.get_symbol_position(sym, side=tr_side, allow_reset=False)
+                            if recheck is not None:
+                                continue
 
-                        tr.status = "CLOSED"
-                        tr.exit_time = datetime.utcnow()
-                        tr.exit_price = exit_px
-                        tr.pnl = round(net_pnl, 4)
-                        tr.fees_and_funding = round(fees_fund, 4)
-                        tr.r_multiple = round(r_mult, 2)
-                        tr.exit_reason = reason
-                        db.commit()
+                            # Position is truly closed on Binance -> clean up any orphan orders on THIS leg only
+                            await self.exchange.cancel_symbol_orders(sym, side=tr_side)
+                            summary = await self.exchange.fetch_closed_trade_summary(sym, entry_ms, tr_side)
+                            if not summary["has_fills"]:
+                                await asyncio.sleep(2.0)
+                                summary = await self.exchange.fetch_closed_trade_summary(sym, entry_ms, tr_side)
 
-                        icon = "💰" if net_pnl >= 0 else "🛑"
-                        self.log(f"ĐÓNG LỆNH [LIVE] {sym} ({tr.side}) [{reason}] @ {exit_px} | Net PnL: {net_pnl:+.2f} USDT ({r_mult:+.2f}R)")
-                        await send_telegram_message(
-                            f"{icon} <b>{self.tag} [SQUEEZE 12H] ĐÓNG LỆNH {sym} ({tr.side}) — {reason}</b>\n"
-                            f"<b>Entry → Exit:</b> <code>{tr.entry_price:.5g}</code> → <code>{exit_px:.5g}</code>\n"
-                            f"<b>PnL ròng (đã trừ phí/funding):</b> <b>{net_pnl:+.2f} USDT</b> (<b>{r_mult:+.2f}R</b>)\n"
-                            f"<b>Phí + Funding:</b> {fees_fund:+.2f} USDT"
-                        )
-                    elif run_watchdog:
-                        # Position is OPEN -> verify BOTH SL and TP exist on Binance; auto-heal if missing!
-                        ords = await self.exchange.get_symbol_open_orders(sym)
-                        if not ords.get("ok"):
-                            continue
-                        pos_side = pos.get("position_side", "BOTH")
-                        all_ords = ords["standard"] + ords["algo"]
-                        has_sl = any(
-                            str(o.get("type") or o.get("orderType") or "").upper() in ("STOP_MARKET", "STOP")
-                            and o.get("positionSide", "BOTH") in (pos_side, "BOTH")
-                            for o in all_ords
-                        )
-                        has_tp = any(
-                            str(o.get("type") or o.get("orderType") or "").upper() in ("TAKE_PROFIT", "TAKE_PROFIT_MARKET", "LIMIT")
-                            and o.get("positionSide", "BOTH") in (pos_side, "BOTH")
-                            for o in all_ords
-                        )
-                        if not has_sl and tr.stop_loss:
-                            healed = await self.exchange.place_conditional_order(sym, "STOP_MARKET", tr.side, pos["amount"], tr.stop_loss)
-                            if healed:
-                                tr.sl_order_id = str(healed.get("id") or healed.get("info", {}).get("algoId") or "")
-                                db.commit()
-                                self.log(f"🛡️ Watchdog đã tự khôi phục SL cứng {sym} @ {tr.stop_loss}", "WARNING")
-                                await send_telegram_message(f"🛡️ <b>{self.tag} [SQUEEZE 12H] WATCHDOG TỰ KHÔI PHỤC SL {sym} @ {tr.stop_loss:.5g}</b>")
-                        if not has_tp and tr.take_profit:
-                            healed_tp = await self.exchange.place_conditional_order(sym, "TAKE_PROFIT", tr.side, pos["amount"], tr.take_profit)
-                            if healed_tp:
-                                tr.tp_order_id = str(healed_tp.get("id") or healed_tp.get("info", {}).get("algoId") or "")
-                                db.commit()
-                                self.log(f"🛡️ Watchdog đã tự khôi phục TP {sym} @ {tr.take_profit}", "WARNING")
-                                await send_telegram_message(f"🛡️ <b>{self.tag} [SQUEEZE 12H] WATCHDOG TỰ KHÔI PHỤC TP {sym} @ {tr.take_profit:.5g}</b>")
+                            exit_px = summary["exit_price"] or (await self.exchange.fetch_mark_price(sym)) or tr["entry_price"]
+                            net_pnl = summary["net_pnl"]
+                            fees_fund = summary["commission"] + summary["funding_fee"]
+                            if not summary["has_fills"] and tr["size"] and tr["entry_price"]:
+                                sgn = 1.0 if tr_side == "LONG" else -1.0
+                                net_pnl = sgn * (exit_px - tr["entry_price"]) * tr["size"]
+
+                            risk_usd = abs(tr["entry_price"] - tr["stop_loss"]) * tr["size"] if (tr["entry_price"] and tr["stop_loss"] and tr["size"]) else 0.0
+                            r_mult = (net_pnl / risk_usd) if risk_usd > 0 else 0.0
+                            if net_pnl > 0 and tr["take_profit"] and abs(exit_px - tr["take_profit"]) / max(1e-9, tr["entry_price"]) < 0.02:
+                                reason = "TP"
+                            elif net_pnl < 0:
+                                reason = "SL"
+                            else:
+                                reason = "CLOSED"
+
+                            db_u = SessionLocal()
+                            try:
+                                row = db_u.query(SqueezeTrade).filter(
+                                    SqueezeTrade.id == tr["id"], SqueezeTrade.status == "OPEN"
+                                ).first()
+                                if row:
+                                    row.status = "CLOSED"
+                                    row.exit_time = _utc_now_naive()
+                                    row.exit_price = exit_px
+                                    row.pnl = round(net_pnl, 4)
+                                    row.fees_and_funding = round(fees_fund, 4)
+                                    row.r_multiple = round(r_mult, 2)
+                                    row.exit_reason = reason
+                                    db_u.commit()
+                            finally:
+                                db_u.close()
+
+                            icon = "💰" if net_pnl >= 0 else "🛑"
+                            self.log(
+                                f"ĐÓNG LỆNH [LIVE] {sym} ({tr_side}) [{reason}] @ {_fmt_px(exit_px)} "
+                                f"| Net PnL: {net_pnl:+.2f} USDT ({r_mult:+.2f}R)"
+                            )
+                            await send_telegram_message(
+                                f"{icon} <b>{html.escape(self.tag)} [SQUEEZE 12H] ĐÓNG LỆNH {html.escape(sym)} ({html.escape(tr_side)}) — {html.escape(reason)}</b>\n"
+                                f"<b>Entry → Exit:</b> <code>{_fmt_px(tr['entry_price'])}</code> → <code>{_fmt_px(exit_px)}</code>\n"
+                                f"<b>PnL ròng (đã trừ phí/funding):</b> <b>{net_pnl:+.2f} USDT</b> (<b>{r_mult:+.2f}R</b>)\n"
+                                f"<b>Phí + Funding:</b> {fees_fund:+.2f} USDT"
+                            )
+                        elif run_watchdog:
+                            # Position is OPEN -> verify BOTH SL and TP exist for THIS leg; auto-heal or emergency-close!
+                            ords = await self.exchange.get_symbol_open_orders(sym)
+                            if not ords.get("ok"):
+                                continue
+                            pos_side = pos.get("position_side", "BOTH")
+                            close_side_upper = "SELL" if tr_side == "LONG" else "BUY"
+                            all_ords = ords["standard"] + ords["algo"]
+
+                            def _matches_leg(o: Dict) -> bool:
+                                ops = str(o.get("positionSide") or "BOTH").upper()
+                                if self.exchange.is_hedge_mode and pos_side in ("LONG", "SHORT"):
+                                    return ops == pos_side
+                                return ops in (pos_side, "BOTH")
+
+                            has_sl = any(
+                                str(o.get("type") or o.get("orderType") or "").upper() in ("STOP_MARKET", "STOP")
+                                and _matches_leg(o)
+                                for o in all_ords
+                            )
+                            has_tp = any(
+                                (
+                                    str(o.get("type") or o.get("orderType") or "").upper() in ("TAKE_PROFIT", "TAKE_PROFIT_MARKET")
+                                    or (
+                                        str(o.get("type") or o.get("orderType") or "").upper() == "LIMIT"
+                                        and str(o.get("side") or "").upper() == close_side_upper
+                                    )
+                                )
+                                and _matches_leg(o)
+                                for o in all_ords
+                            )
+
+                            if not has_sl and tr["stop_loss"]:
+                                mark_now = float(pos.get("mark_price") or 0.0) or (await self.exchange.fetch_mark_price(sym)) or 0.0
+                                sl_breached = (
+                                    mark_now > 0
+                                    and (
+                                        (tr_side == "LONG" and mark_now <= tr["stop_loss"])
+                                        or (tr_side == "SHORT" and mark_now >= tr["stop_loss"])
+                                    )
+                                )
+                                if sl_breached:
+                                    # Stop already breached while SL was missing -> emergency MARKET close immediately!
+                                    _, em_note = await self.exchange._emergency_close_leg(sym, tr_side)
+                                    self.log(
+                                        f"🚨 Watchdog: {sym} ({tr_side}) mất SL & Mark {_fmt_px(mark_now)} đã xuyên SL {_fmt_px(tr['stop_loss'])} -> {em_note}",
+                                        "ERROR",
+                                    )
+                                    await send_telegram_message(
+                                        f"🚨 <b>{html.escape(self.tag)} [SQUEEZE 12H] WATCHDOG ĐÓNG KHẨN {html.escape(sym)} ({html.escape(tr_side)})</b>\n"
+                                        f"SL cứng bị mất và giá Mark <code>{_fmt_px(mark_now)}</code> đã xuyên SL <code>{_fmt_px(tr['stop_loss'])}</code>!\n"
+                                        f"Kết quả: {html.escape(em_note)}"
+                                    )
+                                    continue
+
+                                healed = await self.exchange.place_conditional_order(sym, "STOP_MARKET", tr_side, pos["amount"], tr["stop_loss"])
+                                if healed:
+                                    db_u = SessionLocal()
+                                    try:
+                                        row = db_u.query(SqueezeTrade).filter(SqueezeTrade.id == tr["id"]).first()
+                                        if row:
+                                            row.sl_order_id = str(healed.get("id") or healed.get("info", {}).get("algoId") or "")
+                                            db_u.commit()
+                                    finally:
+                                        db_u.close()
+                                    self.log(f"🛡️ Watchdog đã tự khôi phục SL cứng {sym} ({tr_side}) @ {_fmt_px(tr['stop_loss'])}", "WARNING")
+                                    await send_telegram_message(
+                                        f"🛡️ <b>{html.escape(self.tag)} [SQUEEZE 12H] WATCHDOG TỰ KHÔI PHỤC SL {html.escape(sym)} ({html.escape(tr_side)}) @ {_fmt_px(tr['stop_loss'])}</b>"
+                                    )
+                                else:
+                                    self.log(
+                                        f"🚨 Watchdog KHÔNG THỂ khôi phục SL cứng cho {sym} ({tr_side}) @ {_fmt_px(tr['stop_loss'])}!",
+                                        "ERROR",
+                                    )
+                                    await send_telegram_message(
+                                        f"🚨 <b>{html.escape(self.tag)} [SQUEEZE 12H] LỖI WATCHDOG: KHÔNG VÁ ĐƯỢC SL {html.escape(sym)} ({html.escape(tr_side)})</b>\n"
+                                        f"SL mục tiêu: <code>{_fmt_px(tr['stop_loss'])}</code> — vui lòng kiểm tra sàn ngay!"
+                                    )
+
+                            if not has_tp and tr["take_profit"]:
+                                healed_tp = await self.exchange.place_conditional_order(sym, "TAKE_PROFIT", tr_side, pos["amount"], tr["take_profit"])
+                                if healed_tp:
+                                    db_u = SessionLocal()
+                                    try:
+                                        row = db_u.query(SqueezeTrade).filter(SqueezeTrade.id == tr["id"]).first()
+                                        if row:
+                                            row.tp_order_id = str(healed_tp.get("id") or healed_tp.get("info", {}).get("algoId") or "")
+                                            db_u.commit()
+                                    finally:
+                                        db_u.close()
+                                    self.log(f"🛡️ Watchdog đã tự khôi phục TP {sym} ({tr_side}) @ {_fmt_px(tr['take_profit'])}", "WARNING")
+                                    await send_telegram_message(
+                                        f"🛡️ <b>{html.escape(self.tag)} [SQUEEZE 12H] WATCHDOG TỰ KHÔI PHỤC TP {html.escape(sym)} ({html.escape(tr_side)}) @ {_fmt_px(tr['take_profit'])}</b>"
+                                    )
+                                else:
+                                    self.log(
+                                        f"⚠️ Watchdog chưa khôi phục được TP cho {sym} ({tr_side}) @ {_fmt_px(tr['take_profit'])}",
+                                        "WARNING",
+                                    )
+                                    await send_telegram_message(
+                                        f"⚠️ <b>{html.escape(self.tag)} [SQUEEZE 12H] WATCHDOG CHƯA VÁ ĐƯỢC TP {html.escape(sym)} ({html.escape(tr_side)}) @ {_fmt_px(tr['take_profit'])}</b>"
+                                    )
 
             # --- B. Manage PAPER trades ---
             if paper_trades:
                 marks = await self.exchange.fetch_all_mark_prices()
                 for tr in paper_trades:
-                    mp = marks.get(tr.symbol)
+                    mp = marks.get(tr["symbol"])
                     if not mp:
                         continue
-                    hit_sl = (mp <= tr.stop_loss) if tr.side == "LONG" else (mp >= tr.stop_loss)
-                    hit_tp = (mp >= tr.take_profit) if tr.side == "LONG" else (mp <= tr.take_profit)
+                    hit_sl = (mp <= tr["stop_loss"]) if tr["side"] == "LONG" else (mp >= tr["stop_loss"])
+                    hit_tp = (mp >= tr["take_profit"]) if tr["side"] == "LONG" else (mp <= tr["take_profit"])
                     if hit_sl or hit_tp:
                         reason = "SL" if hit_sl else "TP"
-                        xp = tr.stop_loss if hit_sl else tr.take_profit
-                        sgn = 1.0 if tr.side == "LONG" else -1.0
-                        gross = sgn * (xp - tr.entry_price) * tr.size
+                        xp = tr["stop_loss"] if hit_sl else tr["take_profit"]
+                        sgn = 1.0 if tr["side"] == "LONG" else -1.0
+                        gross = sgn * (xp - tr["entry_price"]) * tr["size"]
                         fee_rate = 0.0014 if hit_sl else 0.0009
-                        fee_usd = tr.notional_usd * fee_rate
+                        fee_usd = tr["notional_usd"] * fee_rate
                         net_pnl = gross - fee_usd
-                        risk_usd = abs(tr.entry_price - tr.stop_loss) * tr.size
-                        tr.status = "CLOSED"
-                        tr.exit_time = datetime.utcnow()
-                        tr.exit_price = xp
-                        tr.pnl = round(net_pnl, 4)
-                        tr.fees_and_funding = round(-fee_usd, 4)
-                        tr.r_multiple = round(net_pnl / max(1e-6, risk_usd), 2)
-                        tr.exit_reason = reason
-                        if self.account_id == 1:
-                            s.paper_balance_usd = max(10.0, float(s.paper_balance_usd or 2500.0) + net_pnl)
-                        db.commit()
-                        self.log(f"ĐÓNG LỆNH [PAPER] {tr.symbol} ({tr.side}) [{reason}] @ {xp} | Net: {net_pnl:+.2f} USDT")
-        finally:
-            db.close()
+                        risk_usd = abs(tr["entry_price"] - tr["stop_loss"]) * tr["size"]
+                        db_p = SessionLocal()
+                        try:
+                            row = db_p.query(SqueezeTrade).filter(
+                                SqueezeTrade.id == tr["id"], SqueezeTrade.status == "OPEN"
+                            ).first()
+                            if row:
+                                row.status = "CLOSED"
+                                row.exit_time = _utc_now_naive()
+                                row.exit_price = xp
+                                row.pnl = round(net_pnl, 4)
+                                row.fees_and_funding = round(-fee_usd, 4)
+                                row.r_multiple = round(net_pnl / max(1e-6, risk_usd), 2)
+                                row.exit_reason = reason
+                                if self.account_id == 1:
+                                    s_row = db_p.query(SqueezeSettings).first()
+                                    if s_row:
+                                        s_row.paper_balance_usd = max(10.0, float(s_row.paper_balance_usd or 2500.0) + net_pnl)
+                                db_p.commit()
+                        finally:
+                            db_p.close()
+                        self.log(f"ĐÓNG LỆNH [PAPER] {tr['symbol']} ({tr['side']}) [{reason}] @ {_fmt_px(xp)} | Net: {net_pnl:+.2f} USDT")
 
     async def manual_close_trade(self, trade_id: int) -> Tuple[bool, str]:
-        """Safely close ONE tracked trade (strictly whitelisted symbol!) on request."""
-        db = SessionLocal()
-        try:
-            tr = db.query(SqueezeTrade).filter(
-                SqueezeTrade.id == trade_id,
-                SqueezeTrade.account_id == self.account_id,
-                SqueezeTrade.status == "OPEN",
-            ).first()
-            if not tr:
-                return False, "Không tìm thấy lệnh đang mở."
-            sym = assert_tradable_symbol(tr.symbol)
-            if (tr.mode or "LIVE").upper() == "LIVE":
-                exit_px = await self.exchange.close_symbol_position(sym)
-                entry_ms = int(tr.entry_time.replace(tzinfo=timezone.utc).timestamp() * 1000) if tr.entry_time else 0
-                summary = await self.exchange.fetch_closed_trade_summary(sym, entry_ms, tr.side)
-                exit_px = summary["exit_price"] or exit_px or tr.entry_price
+        """Safely close ONE tracked trade (strictly whitelisted symbol & exact leg!) on request."""
+        async with self._exec_lock:
+            db = SessionLocal()
+            try:
+                tr = db.query(SqueezeTrade).filter(
+                    SqueezeTrade.id == trade_id,
+                    SqueezeTrade.account_id == self.account_id,
+                    SqueezeTrade.status == "OPEN",
+                ).first()
+                if not tr:
+                    return False, "Không tìm thấy lệnh đang mở."
+                snap = {
+                    "id": tr.id,
+                    "symbol": tr.symbol,
+                    "side": tr.side,
+                    "mode": (tr.mode or "LIVE").upper(),
+                    "entry_time": tr.entry_time,
+                    "entry_price": float(tr.entry_price or 0.0),
+                    "size": float(tr.size or 0.0),
+                    "notional_usd": float(tr.notional_usd or 0.0),
+                    "stop_loss": float(tr.stop_loss or 0.0),
+                }
+            finally:
+                db.close()
+
+            sym = assert_tradable_symbol(snap["symbol"])
+            tr_side = snap["side"]
+            if snap["mode"] == "LIVE":
+                exit_px = await self.exchange.close_symbol_position(sym, side=tr_side)
+                entry_ms = _naive_utc_to_ms(snap["entry_time"], 0)
+                summary = await self.exchange.fetch_closed_trade_summary(sym, entry_ms, tr_side)
+                if not summary["has_fills"]:
+                    await asyncio.sleep(2.0)
+                    summary = await self.exchange.fetch_closed_trade_summary(sym, entry_ms, tr_side)
+                exit_px = summary["exit_price"] or exit_px or (await self.exchange.fetch_mark_price(sym)) or snap["entry_price"]
                 net_pnl = summary["net_pnl"]
                 fees_fund = summary["commission"] + summary["funding_fee"]
+                if not summary["has_fills"] and snap["size"] and snap["entry_price"]:
+                    sgn = 1.0 if tr_side == "LONG" else -1.0
+                    fees_fund = -(snap["notional_usd"] * 0.0014)
+                    net_pnl = sgn * (exit_px - snap["entry_price"]) * snap["size"] + fees_fund
             else:
-                exit_px = (await self.exchange.fetch_mark_price(sym)) or tr.entry_price
-                sgn = 1.0 if tr.side == "LONG" else -1.0
-                fees_fund = -(tr.notional_usd * 0.0014)
-                net_pnl = sgn * (exit_px - tr.entry_price) * tr.size + fees_fund
+                exit_px = (await self.exchange.fetch_mark_price(sym)) or snap["entry_price"]
+                sgn = 1.0 if tr_side == "LONG" else -1.0
+                fees_fund = -(snap["notional_usd"] * 0.0014)
+                net_pnl = sgn * (exit_px - snap["entry_price"]) * snap["size"] + fees_fund
 
-            risk_usd = abs(tr.entry_price - tr.stop_loss) * tr.size if (tr.entry_price and tr.stop_loss and tr.size) else 1.0
-            tr.status = "CLOSED"
-            tr.exit_time = datetime.utcnow()
-            tr.exit_price = exit_px
-            tr.pnl = round(net_pnl, 4)
-            tr.fees_and_funding = round(fees_fund, 4)
-            tr.r_multiple = round(net_pnl / max(1e-6, risk_usd), 2)
-            tr.exit_reason = "MANUAL"
-            db.commit()
-            self.log(f"Đóng tay lệnh #{trade_id} {sym} @ {exit_px} | Net PnL: {net_pnl:+.2f} USDT")
-            return True, f"Đã đóng {sym} @ {exit_px:.5g} (PnL {net_pnl:+.2f} USDT)"
-        finally:
-            db.close()
+            risk_usd = abs(snap["entry_price"] - snap["stop_loss"]) * snap["size"] if (snap["entry_price"] and snap["stop_loss"] and snap["size"]) else 1.0
+            db_u = SessionLocal()
+            try:
+                row = db_u.query(SqueezeTrade).filter(
+                    SqueezeTrade.id == snap["id"], SqueezeTrade.status == "OPEN"
+                ).first()
+                if row:
+                    row.status = "CLOSED"
+                    row.exit_time = _utc_now_naive()
+                    row.exit_price = exit_px
+                    row.pnl = round(net_pnl, 4)
+                    row.fees_and_funding = round(fees_fund, 4)
+                    row.r_multiple = round(net_pnl / max(1e-6, risk_usd), 2)
+                    row.exit_reason = "MANUAL"
+                    db_u.commit()
+            finally:
+                db_u.close()
+
+            self.log(f"Đóng tay lệnh #{trade_id} {sym} ({tr_side}) @ {_fmt_px(exit_px)} | Net PnL: {net_pnl:+.2f} USDT")
+            return True, f"Đã đóng {sym} ({tr_side}) @ {_fmt_px(exit_px)} (PnL {net_pnl:+.2f} USDT)"
