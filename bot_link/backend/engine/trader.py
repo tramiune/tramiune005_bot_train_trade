@@ -156,11 +156,11 @@ class LinkTradingEngine:
             if settings.capital_mode == "ALLOC_PCT":
                 total_bal, free_bal = await self.exchange.get_balance_details("USDT")
                 base_capital = max(0.0, total_bal * (float(settings.allocation_pct) / 100.0))
-                free_margin = free_bal if free_bal > 0 else base_capital * 0.65
+                free_margin = max(0.0, float(free_bal or 0.0))
             else:
                 base_capital = max(0.0, float(settings.fixed_capital_usd))
                 _, free_bal = await self.exchange.get_balance_details("USDT")
-                free_margin = free_bal if free_bal > 0 else base_capital
+                free_margin = max(0.0, float(free_bal or 0.0))
 
         risk_usd = base_capital * risk_frac
         desired_notional = risk_usd / sl_frac
@@ -172,10 +172,17 @@ class LinkTradingEngine:
                 target_b = b
                 break
 
-        usable_margin = max(base_capital * 0.65, free_margin * 0.85) if settings.execution_mode == "LIVE" else base_capital * 0.90
+        # LIVE: luôn tôn trọng free_margin thực tế trên sàn (chừa 15% quỹ đệm), không dùng max() lấy tiền ảo
+        usable_margin = (free_margin * 0.85) if settings.execution_mode == "LIVE" else (base_capital * 0.90)
+        self._last_usable_margin = usable_margin
         max_notional = min(target_b["cap"], usable_margin * target_b["max_lev"])
         notional_usd = min(desired_notional, max_notional)
-        needed_lev = max(1, min(target_b["max_lev"], int((notional_usd / max(1.0, base_capital)) + 1)))
+        # Đồng bộ lại bracket theo notional thực tế sau khi co
+        for b in brackets:
+            if b["floor"] <= notional_usd <= b["cap"]:
+                target_b = b
+                break
+        needed_lev = max(1, min(target_b["max_lev"], int((notional_usd / max(1e-6, usable_margin)) + 1))) if usable_margin > 0 else 1
         # Cross-margin knob at 20x (capped by Binance tier max_lev) keeps initial margin tiny (~$95)
         # without altering SL risk or liquidation on Cross Margin, preserving Free Margin for SOL & XRP.
         leverage = min(target_b["max_lev"], max(20, needed_lev))
@@ -505,6 +512,7 @@ class LinkTradingEngine:
             sl_pct=sl_pct,
             tp_pct=tp_pct,
             order_type=ord_type_clean,
+            max_usable_margin=getattr(self, "_last_usable_margin", None),
         )
         if not res:
             err = self.exchange.last_error or "Lỗi không rõ khi đặt lệnh Binance"

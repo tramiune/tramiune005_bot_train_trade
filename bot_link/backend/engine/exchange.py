@@ -540,6 +540,7 @@ class LinkBinanceFutures:
         sl_pct: float = 0.02,
         tp_pct: float = 0.24,
         order_type: str = "market",
+        max_usable_margin: Optional[float] = None,
     ) -> Optional[Dict]:
         """Execute LINK/USDT live trade on Binance USD-M Futures:
         1) MARKET entry (100% fill rate, zero missed V-bottom +12R trades; supports optional LIMIT mode)
@@ -565,25 +566,48 @@ class LinkBinanceFutures:
             except Exception:
                 pass
 
-            lev_candidates = []
-            for lv in [int(leverage), 50, 25, 20, 10]:
-                if 1 <= lv <= 75 and lv not in lev_candidates:
+            # Fallback đòn bẩy CHỈ thử lại mức yêu cầu (nếu lag mạng) hoặc hạ dần xuống — không bao giờ nhảy ngược lên 50x!
+            req_lev = max(1, min(int(leverage), 75))
+            lev_candidates = [req_lev]
+            for lv in [50, 40, 25, 20, 15, 10, 5, 3, 2, 1]:
+                if lv < req_lev and lv not in lev_candidates:
                     lev_candidates.append(lv)
-            for lv in lev_candidates:
-                try:
-                    await self.exchange.set_leverage(lv, SYMBOL)
+            actual_lev = req_lev
+            lev_set_ok = False
+            for idx_lv, lv in enumerate(lev_candidates):
+                attempts = 2 if idx_lv == 0 else 1
+                for att in range(attempts):
+                    try:
+                        await self.exchange.set_leverage(lv, SYMBOL)
+                        actual_lev = lv
+                        lev_set_ok = True
+                        break
+                    except Exception as e_lev:
+                        if att + 1 < attempts:
+                            await asyncio.sleep(0.3)
+                            continue
+                        print(f"[LINK Exchange] set_leverage({lv}x) warning: {e_lev}")
+                if lev_set_ok:
                     break
-                except Exception as e_lev:
-                    print(f"[LINK Exchange] set_leverage({lv}x) warning: {e_lev}")
-
-            await self.load_markets()
-            formatted_amount = float(self.exchange.amount_to_precision(SYMBOL, amount))
-            if formatted_amount <= 0:
-                self.last_error = f"Khối lượng sau làm tròn không hợp lệ: {formatted_amount}"
-                return None
 
             if entry_price <= 0:
                 entry_price = await self.fetch_mark_price() or 0.0
+            if max_usable_margin is not None and max_usable_margin > 0 and entry_price > 0 and actual_lev < req_lev:
+                max_notional_actual = max_usable_margin * actual_lev
+                if amount * entry_price > max_notional_actual:
+                    amount = max_notional_actual / entry_price
+                    print(
+                        f"[LINK Exchange] Đồng bộ lại size LINK={amount:.4f} (~${max_notional_actual:,.2f}) "
+                        f"khớp với đòn bẩy thực tế {actual_lev}x (từ {req_lev}x).",
+                        flush=True,
+                    )
+
+            await self.load_markets()
+            formatted_amount = float(self.exchange.amount_to_precision(SYMBOL, amount))
+            if formatted_amount <= 0 or (max_usable_margin is not None and actual_lev < req_lev and entry_price > 0 and formatted_amount * entry_price < 20.0):
+                self.last_error = f"Khối lượng sau đồng bộ đòn bẩy ({actual_lev}x) không hợp lệ/dưới tối thiểu sàn: {formatted_amount} LINK"
+                return None
+
             await self.load_markets()
             formatted_entry = float(self.exchange.price_to_precision(SYMBOL, entry_price))
 
@@ -710,6 +734,7 @@ class LinkBinanceFutures:
                 "tp_error": str(tp_err) if tp_err and tp_order is None else None,
                 "fill_price": fill_price,
                 "amount": formatted_amount,
+                "leverage": actual_lev,
                 "sl_price": formatted_sl,
                 "tp_price": formatted_tp,
                 "tp_trigger_price": formatted_tp_trig,

@@ -158,8 +158,18 @@ class TradingEngine:
             if raw_st_sl <= 0:
                 self.log(f"[{symbol}] Invalid raw Supertrend SL: {raw_st_sl}", "ERROR")
                 return
-            # Sizing 1R giữ nguyên theo đường Supertrend gốc (khớp 100% backtest & quản trị rủi ro Gói B)
-            risk_per_coin = abs(entry_price - raw_st_sl)
+            # Sizing 1R giữ nguyên theo đường Supertrend gốc (khớp 100% backtest & quản trị rủi ro Gói B),
+            # kèm sàn an toàn tối thiểu 3.0% (min lịch sử 4.25 năm là 5.47%) để chống phình size nếu nến đóng sát ST
+            raw_st_dist = abs(entry_price - raw_st_sl)
+            min_sol_sl_dist = entry_price * 0.03
+            if raw_st_dist < min_sol_sl_dist:
+                self.log(
+                    f"[{symbol}] 🛡️ Khoảng cách SL Supertrend ({raw_st_dist / max(1e-9, entry_price) * 100:.2f}%) < sàn an toàn 3.0% -> khóa sàn tính size về 3.0%.",
+                    "WARNING",
+                )
+                risk_per_coin = min_sol_sl_dist
+            else:
+                risk_per_coin = raw_st_dist
             # SL cứng STOP_MARKET đặt sẵn ở lớp khiên phòng hộ sập VPS (+15% ngoài đường Supertrend)
             # để râu nến 4H nhúng chạm Supertrend rồi rút chân KHÔNG bao giờ cắt lỗ oan!
             SOL_SHIELD_BUFFER_PCT = 15.0
@@ -271,10 +281,15 @@ class TradingEngine:
 
         # Lấy bảng phân tầng đòn bẩy (Leverage Brackets) trực tiếp từ Binance API
         brackets = await self.exchange.get_leverage_brackets(symbol)
-        own_usable_margin = virtual_balance * 0.65
-        # Cho phép mượn thêm Free Margin nhàn rỗi (tối đa 88% free_balance thực tế trên sàn) để đặt cọc ký quỹ
-        # khi lên các Tier vốn lớn có trần đòn bẩy thấp (50x, 40x, 25x), trong khi SL Risk vẫn giữ cố định theo Ví Ảo
-        shared_usable_margin = max(own_usable_margin, free_balance * 0.88) if free_balance > 0 else own_usable_margin
+        raw_own_usable = virtual_balance * 0.65
+        if has_keys:
+            # LIVE: luôn tôn trọng free_balance thực tế trên Binance (chừa 15% quỹ đệm) — tuyệt đối không dùng max() lấy tiền ảo!
+            real_free_usable = max(0.0, float(free_balance or 0.0)) * 0.85
+            own_usable_margin = min(raw_own_usable, real_free_usable)
+            shared_usable_margin = real_free_usable
+        else:
+            own_usable_margin = raw_own_usable
+            shared_usable_margin = raw_own_usable
 
         target_bracket = brackets[-1]
         for b in brackets:
@@ -283,38 +298,58 @@ class TradingEngine:
                 break
 
         max_in_target = min(target_bracket['cap'], shared_usable_margin * target_bracket['max_lev'])
-        if desired_notional <= max_in_target:
-            min_lev_own = int(notional_value / max(1e-6, own_usable_margin)) + 1
+        if desired_notional <= max_in_target and shared_usable_margin > 0:
+            min_lev_own = int(notional_value / max(1e-6, own_usable_margin)) + 1 if own_usable_margin > 0 else 9999
             if min_lev_own <= min(target_bracket['max_lev'], 75):
                 required_leverage = max(1, min(min_lev_own, target_bracket['max_lev'], 75))
             else:
                 min_lev_shared = int(notional_value / max(1e-6, shared_usable_margin)) + 1
-                required_leverage = max(1, min(max(min_lev_shared, min(min_lev_own, 75)), target_bracket['max_lev']))
+                required_leverage = max(1, min(min_lev_shared, target_bracket['max_lev']))
         else:
             best_feasible = 0.0
             best_lev = target_bracket['max_lev']
-            for b in brackets:
-                cand = min(b['cap'], shared_usable_margin * b['max_lev'])
-                if cand >= b['floor'] and cand > best_feasible:
-                    best_feasible = cand
-                    best_lev = b['max_lev']
-            if best_feasible <= 0:
-                best_feasible = shared_usable_margin * brackets[0]['max_lev']
-                best_lev = brackets[0]['max_lev']
+            if shared_usable_margin > 0:
+                for b in brackets:
+                    cand = min(b['cap'], shared_usable_margin * b['max_lev'])
+                    if cand >= b['floor'] and cand > best_feasible:
+                        best_feasible = cand
+                        best_lev = b['max_lev']
+                if best_feasible <= 0:
+                    best_feasible = shared_usable_margin * brackets[0]['max_lev']
+                    best_lev = brackets[0]['max_lev']
             notional_value = min(desired_notional, best_feasible)
             position_size = notional_value / entry_price
-            required_leverage = max(1, best_lev)
+            required_leverage = max(1, int(best_lev))
             self.log(
-                f"[{symbol}] Tự động co khối lượng theo Tier Binance & Ký quỹ khả dụng: "
+                f"[{symbol}] Tự động co khối lượng theo Tier Binance & Ký quỹ khả dụng thực tế: "
                 f"Notional ${desired_notional:,.2f} -> ${notional_value:,.2f} (Leverage {required_leverage}x, Usable Margin ${shared_usable_margin:,.2f})"
             )
+
+        if has_keys and notional_value < MIN_NOTIONAL_USD:
+            self.log(
+                f"[{symbol}] Bỏ qua lệnh {side}: Notional sau khi co theo Free Margin thực (${free_balance:.2f}) chỉ còn ${notional_value:.2f} < tối thiểu sàn (${MIN_NOTIONAL_USD:.1f}).",
+                "WARNING",
+            )
+            await send_telegram_message(
+                f"ℹ️ <b>{self._tag_prefix} [{strategy}] BỎ QUA LỆNH {side} {symbol} (KHÔNG ĐỦ FREE MARGIN THỰC TẾ)</b>\n"
+                f"Free Margin: ${free_balance:.2f} → Notional tối đa ${notional_value:.2f} &lt; ${MIN_NOTIONAL_USD:.1f}."
+            )
+            return
+
+        # Đồng bộ lại target_bracket theo notional_value sau khi co (tránh vượt trần Tier của size thực tế)
+        for b in brackets:
+            if b['floor'] <= notional_value <= b['cap']:
+                target_bracket = b
+                break
+        max_tier_lev = max(1, int(target_bracket['max_lev']))
+        required_leverage = max(1, min(int(required_leverage), max_tier_lev))
 
         margin_needed = notional_value / max(1, required_leverage)
         borrowed_margin = max(0.0, margin_needed - virtual_balance)
         sl_info_log = f"{sl_price:.4f} (Khiên ±15% ngoài ST {raw_st_sl:.4f})" if strategy == "SOL" else f"{sl_price}"
         self.log(
             f"[{symbol}] Signal detected! Executing {side}. Entry: {entry_price}, SL: {sl_info_log}, TP: {tp_price}, "
-            f"Size: {position_size:.4f} | Notional: ${notional_value:,.2f} | Leverage: {required_leverage}x (Tier Max {target_bracket['max_lev']}x) | "
+            f"Size: {position_size:.4f} | Notional: ${notional_value:,.2f} | Leverage: {required_leverage}x (Tier Max {max_tier_lev}x) | "
             f"Virtual Balance: ${virtual_balance:.2f} [{alloc_pct:.0f}%] | Free Margin: ${free_balance:.2f}"
             + (f" (Mượn tạm ${borrowed_margin:.2f} ký quỹ nhàn rỗi)" if borrowed_margin > 0 else "")
         )
@@ -328,22 +363,36 @@ class TradingEngine:
             except Exception:
                 pass
 
-            lev_candidates = []
-            for lv in [required_leverage, target_bracket['max_lev'], 75, 50, 40, 25, 20, 10]:
-                if 1 <= lv <= 100 and lv not in lev_candidates:
+            # Fallback đòn bẩy CHỈ thử lại mức cần dùng (khi lag mạng) hoặc hạ dần xuống <= min(required_leverage, max_tier_lev)
+            # Tuyệt đối KHÔNG nhảy ngược lên 75x/100x gây lỗi -2027!
+            lev_candidates = [required_leverage]
+            for lv in [75, 50, 40, 25, 20, 15, 10, 5, 3, 2, 1]:
+                if lv < required_leverage and lv <= max_tier_lev and lv not in lev_candidates:
                     lev_candidates.append(lv)
-            for lv in lev_candidates:
-                try:
-                    lev_res = await self.exchange.exchange.fapiPrivatePostLeverage({'symbol': symbol_raw, 'leverage': lv})
-                    actual_leverage = int(lev_res.get('leverage', lv)) if isinstance(lev_res, dict) else lv
+            lev_set_ok = False
+            for idx_lv, lv in enumerate(lev_candidates):
+                attempts = 2 if idx_lv == 0 else 1
+                for att in range(attempts):
+                    try:
+                        lev_res = await self.exchange.exchange.fapiPrivatePostLeverage({'symbol': symbol_raw, 'leverage': lv})
+                        actual_leverage = int(lev_res.get('leverage', lv)) if isinstance(lev_res, dict) else lv
+                        lev_set_ok = True
+                        break
+                    except Exception as e_lev:
+                        if att + 1 < attempts:
+                            await asyncio.sleep(0.3)
+                            continue
+                        self.log(f"[{symbol}] Thử đặt đòn bẩy {lv}x không thành công ({e_lev}), tự động hạ bậc...", "WARNING")
+                if lev_set_ok:
                     break
-                except Exception as e_lev:
-                    self.log(f"[{symbol}] Thử đặt đòn bẩy {lv}x không thành công ({e_lev}), tự động hạ bậc...", "WARNING")
 
             if notional_value > shared_usable_margin * actual_leverage:
                 notional_value = shared_usable_margin * actual_leverage
                 position_size = notional_value / entry_price
                 self.log(f"[{symbol}] Đã đồng bộ lại Size={position_size:.4f} (Notional=${notional_value:,.2f}) khớp với đòn bẩy thực tế {actual_leverage}x.")
+                if notional_value < MIN_NOTIONAL_USD:
+                    self.log(f"[{symbol}] Bỏ qua lệnh {side}: Notional sau hạ đòn bẩy ({actual_leverage}x) chỉ còn ${notional_value:.2f} < ${MIN_NOTIONAL_USD:.1f}.", "WARNING")
+                    return
 
             # Cả XRP & SOL đều dùng lệnh chờ LIMIT (chỉ hủy nếu chưa khớp mà giá đã tới vùng SL/TP)
             entry_order_type = (order_type or "limit").lower()
