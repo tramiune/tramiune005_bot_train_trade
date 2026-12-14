@@ -231,7 +231,11 @@ class TradingEngine:
                     return
                 live_ords = await self.exchange.get_symbol_open_orders(symbol)
                 if not live_ords.get('ok'):
-                    self.log(f"[{symbol}] ⚠️ Không đọc được danh sách lệnh chờ Binance -> hủy mở lệnh mới để chống chồng lệnh!", "WARNING")
+                    self.log(f"[{symbol}] ⚠️ Lần 1 không đọc được lệnh chờ Binance -> thử lại sau 0.5s...", "WARNING")
+                    await asyncio.sleep(0.5)
+                    live_ords = await self.exchange.get_symbol_open_orders(symbol)
+                if not live_ords.get('ok'):
+                    self.log(f"[{symbol}] ⚠️ Không đọc được danh sách lệnh chờ Binance sau 2 lần thử -> hủy mở lệnh mới để chống chồng lệnh!", "WARNING")
                     return
                 has_resting_limit = any(o.get('type') == 'LIMIT' for o in live_ords.get('standard', []))
                 if has_resting_limit:
@@ -260,7 +264,32 @@ class TradingEngine:
                     await send_telegram_message(msg_abort)
                     return
 
-        total_balance, free_balance = await self.exchange.get_balance_details('USDT')
+        total_balance, free_balance = 0.0, 0.0
+        last_bal_err = None
+        for bal_try in range(1, 3):
+            try:
+                total_balance, free_balance = await self.exchange.get_balance_details('USDT')
+                last_bal_err = None
+                if (not has_keys) or (total_balance > 0 and free_balance > 0):
+                    break
+                if bal_try < 2:
+                    self.log(
+                        f"[{symbol}] ⚠️ Đọc số dư lần {bal_try} ra total=${total_balance:.2f}/free=${free_balance:.2f} -> thử lại sau 0.5s...",
+                        "WARNING",
+                    )
+                    await asyncio.sleep(0.5)
+            except Exception as e_bal:
+                last_bal_err = e_bal
+                if bal_try < 2:
+                    self.log(f"[{symbol}] ⚠️ Lỗi đọc số dư Binance lần {bal_try} ({e_bal}) -> thử lại sau 0.5s...", "WARNING")
+                    await asyncio.sleep(0.5)
+        if last_bal_err is not None:
+            self.log(f"[{symbol}] ❌ Không đọc được số dư USDT sau 2 lần thử ({last_bal_err}) -> hủy mở lệnh {side}.", "ERROR")
+            await send_telegram_message(
+                f"⚠️ <b>{self._tag_prefix} [{strategy}] LỖI ĐỌC SỐ DƯ BINANCE — BỎ QUA LỆNH {side} {symbol}</b>\n"
+                f"Không đọc được số dư USDT sau 2 lần thử: <code>{last_bal_err}</code>"
+            )
+            return
         virtual_balance = max(0.0, total_balance * (alloc_pct / 100.0))
         risk_amount = virtual_balance * (current_risk_pct / 100.0)
 
@@ -1629,10 +1658,22 @@ class TradingEngine:
         return None
 
     async def on_candle_closed(self, bot_mode="XRP", expected_open_ms: int = None) -> bool:
-        try:
-            await self.manage_open_trades()
-        except Exception as e_mng:
-            self.log(f"[{bot_mode}] Cảnh báo lỗi phụ trong manage_open_trades: {e_mng}", "WARNING")
+        # Đồng bộ song song cả Nick 1 & Nick 2 trước khi kiểm tra tín hiệu (cô lập hoàn toàn lỗi/timeout từng nick)
+        async def _sync_pre_signal(eng, label_tag: str):
+            try:
+                await asyncio.wait_for(eng.manage_open_trades(), timeout=12.0)
+            except Exception as e_mng:
+                eng.log(f"[{bot_mode}] Cảnh báo lỗi phụ trong manage_open_trades ({label_tag}): {e_mng}", "WARNING")
+
+        pre_sync_tasks = [_sync_pre_signal(self, "NICK 1")]
+        if (
+            self.account_id == 1
+            and self.mirror_trader is not None
+            and self.mirror_trader.exchange.api_key
+            and self.mirror_trader.exchange.secret_key
+        ):
+            pre_sync_tasks.append(_sync_pre_signal(self.mirror_trader, "NICK 2"))
+        await asyncio.gather(*pre_sync_tasks, return_exceptions=True)
 
         try:
             db = SessionLocal()
