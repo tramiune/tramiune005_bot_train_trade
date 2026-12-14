@@ -22,6 +22,8 @@ class BinanceFutures:
         self._hedge_mode_verified = False
         self.last_error = None
         self._last_reset_ts = 0.0
+        self._reset_lock = asyncio.Lock()
+        self._markets_lock = asyncio.Lock()
         self.exchange = self._build_exchange()
 
     def _build_exchange(self):
@@ -38,18 +40,19 @@ class BinanceFutures:
         })
 
     async def reset_session(self):
-        now = time.time()
-        if now - self._last_reset_ts < 5.0:
-            return
-        self._last_reset_ts = now
-        old = self.exchange
-        self.exchange = self._build_exchange()
-        print("[BinanceFutures] Rebuilt HTTP session (fresh CloudFront DNS & TCP pool).")
-        if old:
-            try:
-                await asyncio.wait_for(old.close(), timeout=3.0)
-            except Exception:
-                pass
+        async with self._reset_lock:
+            now = time.time()
+            if now - self._last_reset_ts < 5.0:
+                return
+            self._last_reset_ts = now
+            old = self.exchange
+            self.exchange = self._build_exchange()
+            print("[BinanceFutures] Rebuilt HTTP session (fresh CloudFront DNS & TCP pool).")
+            if old:
+                try:
+                    await asyncio.wait_for(old.close(), timeout=3.0)
+                except Exception:
+                    pass
             
     async def close(self):
         await self.exchange.close()
@@ -90,10 +93,12 @@ class BinanceFutures:
             return balance['total'][coin]
         return 0.0
 
-    async def get_balance_details(self, coin: str = 'USDT'):
+    async def get_balance_details(self, coin: str = 'USDT', allow_reset: bool = True):
         try:
             balance = await self.exchange.fetch_balance()
         except (ccxt_async.RequestTimeout, ccxt_async.NetworkError, asyncio.TimeoutError):
+            if not allow_reset:
+                raise
             await self.reset_session()
             balance = await self.exchange.fetch_balance()
         coin_data = balance.get(coin, {}) if isinstance(balance, dict) else {}
@@ -126,7 +131,7 @@ class BinanceFutures:
             flush=True,
         )
 
-    async def get_symbol_position(self, symbol: str):
+    async def get_symbol_position(self, symbol: str, allow_reset: bool = True):
         """Return live open position strictly for `symbol`, or None if flat (retries 1x on network blip)."""
         if not (self.api_key and self.secret_key):
             return None
@@ -134,6 +139,8 @@ class BinanceFutures:
         try:
             positions = await self.exchange.fapiPrivateV2GetPositionRisk({'symbol': symbol_raw})
         except (ccxt_async.RequestTimeout, ccxt_async.NetworkError, asyncio.TimeoutError):
+            if not allow_reset:
+                raise
             await self.reset_session()
             positions = await self.exchange.fapiPrivateV2GetPositionRisk({'symbol': symbol_raw})
         for p in (positions or []):
@@ -353,29 +360,37 @@ class BinanceFutures:
             print(f"Error setting leverage: {e}")
             return False
 
-    async def load_markets(self):
-        await self.exchange.load_markets()
+    async def load_markets(self, force: bool = False):
+        async with self._markets_lock:
+            if force or not self.exchange.markets:
+                await self.exchange.load_markets(force)
 
-    async def close_position(self, symbol: str):
-        """Cancels all open orders and closes any open position for the symbol with a MARKET order."""
+    async def close_position(self, symbol: str, raise_on_error: bool = False) -> bool:
+        """Cancels all open orders and closes any open position for the symbol with a MARKET order.
+        Returns True if closed cleanly (or already flat), False on failure (or re-raises if raise_on_error=True).
+        """
         try:
             await self.load_markets()
             symbol_raw = symbol.replace('/', '')
             await self.ensure_hedge_mode_known()
-                    
-            # 1. Cancel all resting orders
+
+            # 1. Cancel all resting orders (independent try blocks so std error never skips algo cancel!)
             try:
                 await self.exchange.fapiPrivateDeleteAllOpenOrders({'symbol': symbol_raw})
+            except Exception as e_std:
+                print(f"[{symbol}] cancel std orders note: {e_std}", flush=True)
+            try:
                 await self.exchange.fapiPrivateDeleteAlgoOpenOrders({'symbol': symbol_raw})
-            except Exception:
-                pass
-                
-            # 2. Check position
-            positions = await self.exchange.fapiPrivateV2GetPositionRisk()
-            for p in positions:
-                if p['symbol'] == symbol_raw:
-                    amt = float(p['positionAmt'])
+            except Exception as e_alg:
+                print(f"[{symbol}] cancel algo orders note: {e_alg}", flush=True)
+
+            # 2. Check position & close via MARKET
+            positions = await self.exchange.fapiPrivateV2GetPositionRisk({'symbol': symbol_raw})
+            for p in (positions or []):
+                if p.get('symbol') == symbol_raw:
+                    amt = float(p.get('positionAmt') or 0.0)
                     if abs(amt) > 0:
+                        await self.load_markets()
                         close_side = 'sell' if amt > 0 else 'buy'
                         close_amt = float(self.exchange.amount_to_precision(symbol, abs(amt)))
                         pos_side_raw = str(p.get('positionSide') or 'BOTH').upper()
@@ -390,20 +405,44 @@ class BinanceFutures:
                             params['positionSide'] = pos_side_raw if pos_side_raw in ('LONG', 'SHORT') else ('LONG' if amt > 0 else 'SHORT')
                         else:
                             params['reduceOnly'] = True
-                        print(f"[{symbol}] Closing open {pos_side_raw} position of {close_amt} via MARKET {close_side}...")
+                        print(f"[{symbol}] Closing open {pos_side_raw} position of {close_amt} via MARKET {close_side}...", flush=True)
                         await self.exchange.create_order(symbol, 'market', close_side, close_amt, params=params)
+            return True
         except Exception as e:
-            print(f"[{symbol}] Error closing position: {e}")
+            print(f"[{symbol}] Error closing position: {e}", flush=True)
+            if raise_on_error:
+                raise
+            return False
+
+    async def emergency_close_symbol(self, symbol: str):
+        """3x-retry emergency cancel & close with live flat-position verification (NEVER lies on failure!)."""
+        last_err = None
+        for attempt in range(1, 4):
+            try:
+                await self.close_position(symbol, raise_on_error=True)
+                await asyncio.sleep(0.3)
+                rem = await self.get_symbol_position(symbol, allow_reset=False)
+                if rem is None:
+                    return True, f"đã TỰ HỦY/ĐÓNG KHẨN sạch {symbol} (xác nhận vị thế = 0 trên sàn)"
+                last_err = f"vẫn còn vị thế {rem['side']} {rem['amount']} trên sàn sau khi đóng"
+            except Exception as e_em:
+                last_err = e_em
+                print(f"[{symbol}] CRITICAL emergency close attempt {attempt}/3 failed: {e_em}", flush=True)
+            if attempt < 3:
+                await asyncio.sleep(0.5 * attempt)
+        return False, f"KHẨN CẤP: LỖI TỰ ĐÓNG {symbol} ({last_err}) — KIỂM TRA BINANCE NGAY!"
 
     async def execute_full_trade(self, symbol: str, side: str, amount: float, entry_price: float, sl_price: float, tp_price: float, tp2_price: float = 0.0, order_type: str = "limit"):
         """Armored execution strictly scoped to `symbol` (Zero Naked Position guarantee):
         1) Entry order: MARKET (for SOL 4H trend-following: zero missed waves) or LIMIT (for XRP 5m)
-        2) Hard STOP_MARKET SL retried 3x; if all 3 fail -> IMMEDIATELY cancels resting entry & emergency-closes
-           any filled position on `symbol` (never leaves an unprotected position!)
+        2) Hard STOP_MARKET SL retried 3x; ANY exception or failure after entry submission before SL is
+           confirmed IMMEDIATELY cancels resting entry & emergency-closes any filled position on `symbol`!
         3) TAKE_PROFIT_MARKET TP (single or 50/50 split) retried 3x; if TP fails while SL is safely placed,
            still returns entry_order with tp_placed=False so DB tracks the live trade & 60s Watchdog heals TP!
         """
         self.last_error = None
+        entry_submitted = False
+        sl_confirmed = False
         try:
             await self.load_markets()
             await self.ensure_hedge_mode_known()
@@ -426,13 +465,14 @@ class BinanceFutures:
             entry_params = {}
             if self.is_hedge_mode:
                 entry_params['positionSide'] = pos_side
+            entry_submitted = True
             if ord_type == "market":
                 print(f"Placing ENTRY Market {side} for {formatted_amount} {symbol} (ref {formatted_entry})", flush=True)
                 entry_order = await self.exchange.create_order(symbol, 'market', side, formatted_amount, params=entry_params)
                 fill_px = float(entry_order.get('average') or entry_order.get('price') or 0.0) if isinstance(entry_order, dict) else 0.0
                 if fill_px <= 0:
                     await asyncio.sleep(0.25)
-                    pos_chk = await self.get_symbol_position(symbol)
+                    pos_chk = await self.get_symbol_position(symbol, allow_reset=False)
                     if pos_chk and pos_chk.get('entry_price', 0.0) > 0:
                         fill_px = float(pos_chk['entry_price'])
                 actual_fill_price = fill_px if fill_px > 0 else formatted_entry
@@ -452,8 +492,10 @@ class BinanceFutures:
             sl_err = None
             for attempt in range(1, 4):
                 try:
+                    await self.load_markets()
                     print(f"Placing STOP_MARKET {close_side} at {formatted_sl} (attempt {attempt}/3)", flush=True)
                     sl_order = await self.exchange.create_order(symbol, 'STOP_MARKET', close_side, formatted_amount, params=sl_params)
+                    sl_confirmed = True
                     break
                 except Exception as e_sl:
                     sl_err = e_sl
@@ -462,18 +504,16 @@ class BinanceFutures:
                         await asyncio.sleep(0.4)
 
             if sl_order is None:
-                # ZERO NAKED POSITION: cancel unfilled entry AND market-close any filled amount immediately!
-                try:
-                    await self.close_position(symbol)
-                except Exception as e_em:
-                    print(f"[{symbol}] CRITICAL emergency close error: {e_em}", flush=True)
-                self.last_error = f"Không đặt được SL cứng sau 3 lần thử ({sl_err}) -> đã TỰ HỦY/ĐÓNG KHẨN {symbol}!"
+                # ZERO NAKED POSITION: cancel unfilled entry AND market-close any filled amount with verification!
+                _, em_note = await self.emergency_close_symbol(symbol)
+                self.last_error = f"Không đặt được SL cứng sau 3 lần thử ({sl_err}) -> {em_note}"
                 return None
 
             # 4. Take Profit Order(s) (3 retries each; never drop trade tracking if SL is already active!)
             tp_placed = True
             tp_error = None
             if tp_price > 0 and abs(tp_price - entry_price) / entry_price < 2.0:
+                await self.load_markets()
                 tp_legs = []
                 if formatted_tp2 > 0 and abs(tp2_price - entry_price) / entry_price < 2.0:
                     amt_tp1 = float(self.exchange.amount_to_precision(symbol, formatted_amount * 0.5))
@@ -495,6 +535,7 @@ class BinanceFutures:
                     last_tp_err = None
                     for attempt in range(1, 4):
                         try:
+                            await self.load_markets()
                             print(f"Placing TAKE_PROFIT_MARKET {leg_lbl} ({leg_amt}) {close_side} at {leg_px} (attempt {attempt}/3)", flush=True)
                             await self.exchange.create_order(symbol, 'TAKE_PROFIT_MARKET', close_side, leg_amt, params=tp_params)
                             leg_ok = True
@@ -519,6 +560,12 @@ class BinanceFutures:
                 entry_order['_order_type'] = ord_type
             return entry_order
         except Exception as e:
-            self.last_error = str(e)
-            print(f"Error executing full trade on Binance: {e}", flush=True)
+            if entry_submitted and not sl_confirmed:
+                await asyncio.sleep(0.3)
+                _, em_note = await self.emergency_close_symbol(symbol)
+                self.last_error = f"Lỗi sau khi gửi lệnh vào ({e}) -> {em_note}"
+                print(f"[{symbol}] CRITICAL post-entry exception: {e} -> {em_note}", flush=True)
+            else:
+                self.last_error = str(e)
+                print(f"Error executing full trade on Binance: {e}", flush=True)
             return None

@@ -98,7 +98,9 @@ async def get_status(db: Session = Depends(get_db)):
     binance_total, binance_free = (0.0, 0.0)
     if trader_instance.exchange.has_credentials:
         try:
-            binance_total, binance_free = await trader_instance.exchange.get_balance_details("USDT")
+            binance_total, binance_free = await asyncio.wait_for(
+                trader_instance.exchange.get_balance_details("USDT", allow_reset=False), timeout=8.0
+            )
         except Exception:
             pass
 
@@ -343,11 +345,15 @@ async def get_account2_status(db: Session = Depends(get_db)):
     live_pos = None
     if configured:
         try:
-            total_bal, free_bal = await mirror_trader.exchange.get_balance_details("USDT")
+            total_bal, free_bal = await asyncio.wait_for(
+                mirror_trader.exchange.get_balance_details("USDT", allow_reset=False), timeout=8.0
+            )
         except Exception:
             pass
         try:
-            live_pos = await mirror_trader.exchange.get_link_position()
+            live_pos = await asyncio.wait_for(
+                mirror_trader.exchange.get_link_position(allow_reset=False), timeout=8.0
+            )
         except Exception:
             pass
 

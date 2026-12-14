@@ -275,11 +275,15 @@ async def get_account2_status(db: Session = Depends(get_db)):
     live_pos = None
     if configured:
         try:
-            total_bal, free_bal = await mirror_trader.exchange.get_balance_details("USDT")
+            total_bal, free_bal = await asyncio.wait_for(
+                mirror_trader.exchange.get_balance_details("USDT", allow_reset=False), timeout=8.0
+            )
         except Exception:
             pass
         try:
-            live_pos = await mirror_trader.exchange.get_symbol_position(symbol)
+            live_pos = await asyncio.wait_for(
+                mirror_trader.exchange.get_symbol_position(symbol, allow_reset=False), timeout=8.0
+            )
         except Exception:
             pass
 

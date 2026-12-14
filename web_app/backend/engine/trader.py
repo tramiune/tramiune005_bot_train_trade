@@ -747,16 +747,57 @@ class TradingEngine:
                             f"🛡️ <b>{self._tag_prefix} [WATCHDOG — {own_symbol}] ĐÃ TỰ KHÔI PHỤC SL BỊ THIẾU!</b>\n"
                             f"<b>Side:</b> {trade.side} | <b>SL:</b> {trade.stop_loss} | <b>Size:</b> {cur_amt}"
                         )
+                    else:
+                        self.log(f"[{own_symbol}] 🚨 WATCHDOG KHÔNG THỂ khôi phục STOP_MARKET SL tại {trade.stop_loss}!", "ERROR")
+                        await send_telegram_message(
+                            f"🚨 <b>{self._tag_prefix} [WATCHDOG — {own_symbol}] LỖI KHÔNG VÁ ĐƯỢC SL!</b>\n"
+                            f"<b>Side:</b> {trade.side} | <b>SL mục tiêu:</b> {trade.stop_loss} | <b>Mark:</b> {mark_p}\n"
+                            f"<i>Vui lòng kiểm tra Binance ngay!</i>"
+                        )
                 else:
-                    self.log(
-                        f"[{own_symbol}] 🚨 WATCHDOG KHẨN: Thiếu SL và giá Mark ({mark_p}) đã vượt qua mốc SL DB ({trade.stop_loss})!",
-                        "ERROR",
-                    )
-                    await send_telegram_message(
-                        f"🚨 <b>{self._tag_prefix} [KHẨN — {own_symbol}] THIẾU SL & GIÁ ĐÃ VƯỢT MỐC SL!</b>\n"
-                        f"<b>Side:</b> {trade.side} | <b>Mark:</b> {mark_p} | <b>SL DB:</b> {trade.stop_loss}\n"
-                        f"<i>Kiểm tra ngay trên Binance!</i>"
-                    )
+                    # KIỂM TRA KÉP (1.0s) để xác suất cắt nhầm = 0%: xác nhận lại cả openOrders+algoOrders ok=True,
+                    # vẫn còn vị thế, vẫn KHÔNG có SL, và Mark mới nhất VẪN xuyên qua trade.stop_loss!
+                    await asyncio.sleep(1.0)
+                    ords2 = await self.exchange.get_symbol_open_orders(own_symbol)
+                    pos2 = None
+                    try:
+                        pos2 = await self.exchange.get_symbol_position(own_symbol, allow_reset=False)
+                    except Exception:
+                        pos2 = None
+                    still_no_sl = False
+                    mark2 = mark_p
+                    if ords2.get('ok') and pos2 is not None and pos2.get('side') == trade.side:
+                        mark2 = float(pos2.get('mark_price') or mark_p)
+                        has_sl2 = any(
+                            a.get('orderType') == 'STOP_MARKET' and a.get('positionSide', 'BOTH') in (pos_side, 'BOTH')
+                            for a in ords2.get('algo', [])
+                        ) or any(
+                            o.get('type') == 'STOP_MARKET' and o.get('positionSide', 'BOTH') in (pos_side, 'BOTH')
+                            for o in ords2.get('standard', [])
+                        )
+                        still_breached = (
+                            (trade.side == 'LONG' and mark2 > 0 and mark2 <= trade.stop_loss)
+                            or (trade.side == 'SHORT' and mark2 > 0 and mark2 >= trade.stop_loss)
+                        )
+                        still_no_sl = (not has_sl2) and still_breached
+
+                    if still_no_sl:
+                        _, em_note = await self.exchange.emergency_close_symbol(own_symbol)
+                        self.log(
+                            f"[{own_symbol}] 🚨 WATCHDOG KHẨN: Xác nhận kép mất SL & Mark ({mark2}) đã xuyên SL ({trade.stop_loss}) -> {em_note}",
+                            "ERROR",
+                        )
+                        await send_telegram_message(
+                            f"🚨 <b>{self._tag_prefix} [WATCHDOG ĐÓNG KHẨN — {own_symbol}] MẤT SL & GIÁ ĐÃ XUYÊN SL!</b>\n"
+                            f"<b>Side:</b> {trade.side} | <b>Mark:</b> {mark2} | <b>SL DB:</b> {trade.stop_loss}\n"
+                            f"<b>Hành động:</b> {em_note}"
+                        )
+                        continue
+                    else:
+                        self.log(
+                            f"[{own_symbol}] ⚠️ WATCHDOG kiểm tra kép thấy SL đã có hoặc giá chưa xuyên mốc SL ({trade.stop_loss}) -> không đóng khẩn.",
+                            "WARNING",
+                        )
 
             # Kiểm tra & tự đặt bù TP cho XRP (SOL không dùng TP cứng)
             if own_symbol == "XRP/USDT" and trade.take_profit and trade.take_profit > 0 and entry_p > 0:
@@ -776,6 +817,7 @@ class TradingEngine:
                         safe_tp1 = ((trade.side == 'LONG' and mark_p < tp1_px) or (trade.side == 'SHORT' and mark_p > tp1_px)) if mark_p > 0 else True
                         safe_tp2 = ((trade.side == 'LONG' and mark_p < tp2_px) or (trade.side == 'SHORT' and mark_p > tp2_px)) if mark_p > 0 else True
                         if safe_tp1 and safe_tp2:
+                            await self.exchange.load_markets()
                             a1 = float(self.exchange.exchange.amount_to_precision(own_symbol, cur_amt * 0.5))
                             a2 = float(self.exchange.exchange.amount_to_precision(own_symbol, cur_amt - a1))
                             r1 = await self.exchange.place_conditional_order(own_symbol, 'TAKE_PROFIT_MARKET', trade.side, a1, tp1_px)

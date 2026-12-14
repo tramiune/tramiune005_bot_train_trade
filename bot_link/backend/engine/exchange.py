@@ -29,6 +29,8 @@ class LinkBinanceFutures:
         self._hedge_mode_verified: bool = False
         self.last_error: Optional[str] = None
         self._last_reset_ts: float = 0.0
+        self._reset_lock = asyncio.Lock()
+        self._markets_lock = asyncio.Lock()
         self.exchange = self._build_exchange()
 
     @property
@@ -51,17 +53,18 @@ class LinkBinanceFutures:
         return ccxt_async.binance(cfg)
 
     async def reset_session(self):
-        now = time.time()
-        if now - self._last_reset_ts < 5.0:
-            return
-        self._last_reset_ts = now
-        old = self.exchange
-        self.exchange = self._build_exchange()
-        if old:
-            try:
-                await asyncio.wait_for(old.close(), timeout=3.0)
-            except Exception:
-                pass
+        async with self._reset_lock:
+            now = time.time()
+            if now - self._last_reset_ts < 5.0:
+                return
+            self._last_reset_ts = now
+            old = self.exchange
+            self.exchange = self._build_exchange()
+            if old:
+                try:
+                    await asyncio.wait_for(old.close(), timeout=3.0)
+                except Exception:
+                    pass
 
     async def close(self):
         try:
@@ -69,8 +72,10 @@ class LinkBinanceFutures:
         except Exception:
             pass
 
-    async def load_markets(self):
-        await self.exchange.load_markets()
+    async def load_markets(self, force: bool = False):
+        async with self._markets_lock:
+            if force or not self.exchange.markets:
+                await self.exchange.load_markets(force)
 
     async def _fetch_ohlcv_once(self, timeframe: str, limit: int, params: dict):
         try:
@@ -138,12 +143,14 @@ class LinkBinanceFutures:
         except Exception:
             return None
 
-    async def get_balance_details(self, coin: str = "USDT") -> Tuple[float, float]:
+    async def get_balance_details(self, coin: str = "USDT", allow_reset: bool = True) -> Tuple[float, float]:
         if not self.has_credentials:
             return 0.0, 0.0
         try:
             bal = await self.exchange.fetch_balance()
         except (ccxt_async.RequestTimeout, ccxt_async.NetworkError, asyncio.TimeoutError):
+            if not allow_reset:
+                raise
             await self.reset_session()
             bal = await self.exchange.fetch_balance()
         coin_data = bal.get(coin, {}) if isinstance(bal, dict) else {}
@@ -205,13 +212,15 @@ class LinkBinanceFutures:
             flush=True,
         )
 
-    async def get_link_position(self) -> Optional[Dict]:
+    async def get_link_position(self, allow_reset: bool = True) -> Optional[Dict]:
         """Return live open position strictly for LINKUSDT, or None if flat."""
         if not self.has_credentials:
             return None
         try:
             positions = await self.exchange.fapiPrivateV2GetPositionRisk({"symbol": SYMBOL_RAW})
         except (ccxt_async.RequestTimeout, ccxt_async.NetworkError, asyncio.TimeoutError):
+            if not allow_reset:
+                raise
             await self.reset_session()
             positions = await self.exchange.fapiPrivateV2GetPositionRisk({"symbol": SYMBOL_RAW})
         for p in positions or []:
@@ -248,9 +257,10 @@ class LinkBinanceFutures:
         await self.load_markets()
         await self.ensure_hedge_mode_known()
         await self.cancel_link_orders()
-        pos = await self.get_link_position()
+        pos = await self.get_link_position(allow_reset=False)
         if not pos:
             return None
+        await self.load_markets()
         close_side = "sell" if pos["side"] == "LONG" else "buy"
         close_amt = float(self.exchange.amount_to_precision(SYMBOL, pos["amount"]))
         pos_side_raw = str(pos.get("position_side") or "BOTH").upper()
@@ -267,6 +277,26 @@ class LinkBinanceFutures:
             params["reduceOnly"] = True
         order = await self.exchange.create_order(SYMBOL, "market", close_side, close_amt, params=params)
         return float(order.get("average") or order.get("price") or pos["mark_price"] or 0.0)
+
+    async def emergency_close_link(self) -> Tuple[bool, str]:
+        """3x-retry emergency cancel & close for LINKUSDT with flat-position verification."""
+        last_err = None
+        for attempt in range(1, 4):
+            try:
+                px = await self.close_link_position()
+                await asyncio.sleep(0.3)
+                rem = await self.get_link_position(allow_reset=False)
+                if rem is None:
+                    if px is not None:
+                        return True, f"đã TỰ HỦY/ĐÓNG KHẨN sạch LINKUSDT @ {px} (xác nhận vị thế = 0)"
+                    return True, "đã TỰ HỦY sạch lệnh chờ LINKUSDT (xác nhận vị thế = 0)"
+                last_err = f"vẫn còn vị thế {rem['side']} {rem['amount']} LINK trên sàn sau khi đóng"
+            except Exception as e_em:
+                last_err = e_em
+                print(f"[LINK Exchange] CRITICAL emergency close attempt {attempt}/3 failed: {e_em}", flush=True)
+            if attempt < 3:
+                await asyncio.sleep(0.5 * attempt)
+        return False, f"KHẨN CẤP: LỖI TỰ ĐÓNG LINKUSDT ({last_err}) — KIỂM TRA BINANCE NGAY!"
 
     async def fetch_recent_realized_pnl(self, start_time_ms: int) -> Tuple[float, float]:
         """Sum realized PnL and fees/funding from Binance income history strictly for LINKUSDT."""
@@ -524,6 +554,8 @@ class LinkBinanceFutures:
             self.last_error = "Chưa cấu hình BINANCE_API_KEY / BINANCE_SECRET_KEY"
             return None
 
+        entry_submitted = False
+        sl_confirmed = False
         try:
             await self.load_markets()
             await self.ensure_hedge_mode_known()
@@ -544,6 +576,7 @@ class LinkBinanceFutures:
                 except Exception as e_lev:
                     print(f"[LINK Exchange] set_leverage({lv}x) warning: {e_lev}")
 
+            await self.load_markets()
             formatted_amount = float(self.exchange.amount_to_precision(SYMBOL, amount))
             if formatted_amount <= 0:
                 self.last_error = f"Khối lượng sau làm tròn không hợp lệ: {formatted_amount}"
@@ -551,6 +584,7 @@ class LinkBinanceFutures:
 
             if entry_price <= 0:
                 entry_price = await self.fetch_mark_price() or 0.0
+            await self.load_markets()
             formatted_entry = float(self.exchange.price_to_precision(SYMBOL, entry_price))
 
             open_side = "buy" if side == "LONG" else "sell"
@@ -562,6 +596,7 @@ class LinkBinanceFutures:
             if self.is_hedge_mode:
                 entry_params["positionSide"] = side
 
+            entry_submitted = True
             if ord_type == "market":
                 entry_order = await self.exchange.create_order(
                     SYMBOL, "market", open_side, formatted_amount, params=entry_params
@@ -572,7 +607,7 @@ class LinkBinanceFutures:
                     pos = None
                     for _ in range(3):
                         await asyncio.sleep(0.25)
-                        pos = await self.get_link_position()
+                        pos = await self.get_link_position(allow_reset=False)
                         if pos and pos.get("side") == side and pos.get("entry_price", 0.0) > 0:
                             break
                     if pos and pos.get("side") == side:
@@ -582,6 +617,7 @@ class LinkBinanceFutures:
                             filled_qty = float(pos["amount"])
                 if fill_price <= 0:
                     fill_price = (await self.fetch_mark_price()) or formatted_entry
+                await self.load_markets()
                 if filled_qty > 0:
                     formatted_amount = float(self.exchange.amount_to_precision(SYMBOL, filled_qty))
             else:
@@ -591,6 +627,7 @@ class LinkBinanceFutures:
                 avg_px = float(entry_order.get("average") or 0.0) if isinstance(entry_order, dict) else 0.0
                 fill_price = avg_px if avg_px > 0 else formatted_entry
 
+            await self.load_markets()
             raw_sl = fill_price * (1.0 - sl_pct) if side == "LONG" else fill_price * (1.0 + sl_pct)
             raw_tp = fill_price * (1.0 + tp_pct) if side == "LONG" else fill_price * (1.0 - tp_pct)
             formatted_sl = float(self.exchange.price_to_precision(SYMBOL, raw_sl))
@@ -609,23 +646,22 @@ class LinkBinanceFutures:
             sl_err = None
             for attempt in range(1, 4):
                 try:
+                    await self.load_markets()
                     sl_order = await self.exchange.create_order(
                         SYMBOL, "STOP_MARKET", close_side, formatted_amount, params=sl_params
                     )
+                    sl_confirmed = True
                     break
                 except Exception as e_sl:
                     sl_err = e_sl
-                    print(f"[LINK Exchange] STOP_MARKET attempt {attempt}/3 failed: {e_sl}")
+                    print(f"[LINK Exchange] STOP_MARKET attempt {attempt}/3 failed: {e_sl}", flush=True)
                     if attempt < 3:
                         await asyncio.sleep(0.4)
 
             if sl_order is None:
                 # NEVER leave an unprotected position or resting entry order on Binance!
-                try:
-                    await self.close_link_position()
-                except Exception as e_em:
-                    print(f"[LINK Exchange] CRITICAL emergency close error: {e_em}")
-                self.last_error = f"Không đặt được SL cứng ({sl_err}) -> đã TỰ HỦY/ĐÓNG khẩn vị thế LINKUSDT!"
+                _, em_note = await self.emergency_close_link()
+                self.last_error = f"Không đặt được SL cứng ({sl_err}) -> {em_note}"
                 return None
 
             # 3. Hard TAKE_PROFIT (Algo Conditional Limit at exact +24%, trigger 0.20% ahead -> 0% slippage & Maker fee!)
@@ -634,6 +670,7 @@ class LinkBinanceFutures:
             tp_type_used = "TAKE_PROFIT (LIMIT)"
             for attempt in range(1, 4):
                 try:
+                    await self.load_markets()
                     tp_params = {"stopPrice": formatted_tp_trig}
                     if self.is_hedge_mode:
                         tp_params["positionSide"] = side
@@ -645,7 +682,7 @@ class LinkBinanceFutures:
                     break
                 except Exception as e_tp:
                     tp_err = e_tp
-                    print(f"[LINK Exchange] TAKE_PROFIT (Limit) attempt {attempt}/3 failed: {e_tp}")
+                    print(f"[LINK Exchange] TAKE_PROFIT (Limit) attempt {attempt}/3 failed: {e_tp}", flush=True)
                     if attempt == 3:
                         # Fallback to TAKE_PROFIT_MARKET on final attempt so trade is never without TP
                         try:
@@ -678,6 +715,12 @@ class LinkBinanceFutures:
                 "tp_trigger_price": formatted_tp_trig,
             }
         except Exception as e:
-            self.last_error = str(e)
-            print(f"[LINK Exchange] Live execution error: {e}")
+            if entry_submitted and not sl_confirmed:
+                await asyncio.sleep(0.3)
+                _, em_note = await self.emergency_close_link()
+                self.last_error = f"Lỗi sau khi gửi lệnh vào ({e}) -> {em_note}"
+                print(f"[LINK Exchange] CRITICAL post-entry exception: {e} -> {em_note}", flush=True)
+            else:
+                self.last_error = str(e)
+                print(f"[LINK Exchange] Live execution error: {e}", flush=True)
             return None

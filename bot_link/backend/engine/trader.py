@@ -298,7 +298,7 @@ class LinkTradingEngine:
             self.last_candle_open_ms = closed_ts
             return True
 
-        entry_ref = float(df["close"].iloc[-2])  # Exact closed price of 30m signal candle for LIMIT entry
+        entry_ref = float(df["close"].iloc[-2])  # Signal candle close price (sizing reference; live entry uses MARKET)
         plan = None
         if run_acc1:
             # Pre-compute sizing plan BEFORE committing last_candle_open_ms so transient balance API lag retries cleanly
@@ -403,7 +403,7 @@ class LinkTradingEngine:
         funding_rate: Optional[float] = None,
         tag: str = "",
         precomputed_plan: Optional[Tuple[float, float, float, int, float]] = None,
-        order_type: str = "limit",
+        order_type: str = "market",
     ) -> Dict:
         async with self._trade_lock:
             return await self._open_trade_locked(
@@ -422,7 +422,7 @@ class LinkTradingEngine:
         funding_rate: Optional[float] = None,
         tag: str = "",
         precomputed_plan: Optional[Tuple[float, float, float, int, float]] = None,
-        order_type: str = "limit",
+        order_type: str = "market",
     ) -> Dict:
         db = SessionLocal()
         s = get_or_create_settings(db)
@@ -437,12 +437,13 @@ class LinkTradingEngine:
 
         now_utc = datetime.now(timezone.utc)
         now_ms = int(now_utc.timestamp() * 1000)
+        ord_type_clean = (order_type or "market").lower()
 
         if exec_mode == "PAPER":
             fill_price = entry_ref_price
             sl_price = round(fill_price * (1.0 - sl_pct) if side == "LONG" else fill_price * (1.0 + sl_pct), 4)
             tp_price = round(fill_price * (1.0 + tp_pct) if side == "LONG" else fill_price * (1.0 - tp_pct), 4)
-            entry_fee = notional_usd * FEE_MAKER_TP
+            entry_fee = notional_usd * (FEE_TAKER_SLIP if ord_type_clean == "market" else FEE_MAKER_TP)
 
             db = SessionLocal()
             tr = LinkTrade(
@@ -474,9 +475,10 @@ class LinkTradingEngine:
                 f"[📝 PAPER] MỞ LỆNH #{tid} {side} LINK/USDT @ {fill_price:.4f} | SL={sl_price:.4f} (-{sl_pct*100:.1f}%) "
                 f"| TP={tp_price:.4f} (+{tp_pct*100:.0f}%) | Size={qty:.2f} LINK (${notional_usd:,.1f}, {leverage}x) | Risk=${risk_usd:.2f}{tag}"
             )
+            paper_entry_lbl = "Market" if ord_type_clean == "market" else "Limit"
             await send_telegram_message(
                 f"📝 <b>{self._tag_prefix} [PAPER — LINK 30m] MỞ LỆNH {side}</b>{tag}\n"
-                f"<b>Entry (Limit):</b> {fill_price:.4f} | <b>SL:</b> {sl_price:.4f} | <b>TP (Limit Maker):</b> {tp_price:.4f}\n"
+                f"<b>Entry ({paper_entry_lbl}):</b> {fill_price:.4f} | <b>SL:</b> {sl_price:.4f} | <b>TP (Limit Maker):</b> {tp_price:.4f}\n"
                 f"<b>Size:</b> {qty:.2f} LINK (${notional_usd:,.1f} / {leverage}x) | <b>Risk:</b> ${risk_usd:.2f}"
             )
             return {"status": "ok", "mode": "PAPER", "trade_id": tid, "message": f"Đã mở lệnh PAPER {side} @ {fill_price:.4f}"}
@@ -494,8 +496,7 @@ class LinkTradingEngine:
             )
             return {"status": "skipped", "message": msg_min}
 
-        # LIVE EXECUTION ON BINANCE FUTURES (LIMIT Entry + STOP_MARKET SL + TAKE_PROFIT Conditional Limit TP)
-        ord_type_clean = (order_type or "limit").lower()
+        # LIVE EXECUTION ON BINANCE FUTURES (MARKET Entry + STOP_MARKET SL + TAKE_PROFIT Conditional Limit TP)
         res = await self.exchange.execute_link_live_trade(
             side=side,
             amount=qty,
@@ -544,18 +545,19 @@ class LinkTradingEngine:
         db.close()
 
         tp_note = "" if res.get("tp_placed", True) else f" ⚠️ CẢNH BÁO CHƯA ĐẶT ĐƯỢC TP ({res.get('tp_error')})"
+        action_lbl = "ĐÃ KHỚP LỆNH" if entry_type_lbl == "MARKET" else "ĐÃ ĐẶT LỆNH"
         self.log(
-            f"[🚀 LIVE] ĐÃ ĐẶT LỆNH #{tid} {side} ({entry_type_lbl}) LINK/USDT @ {fill_price:.4f} | SL={sl_price:.4f} (STOP_MARKET) "
+            f"[🚀 LIVE] {action_lbl} #{tid} {side} ({entry_type_lbl}) LINK/USDT @ {fill_price:.4f} | SL={sl_price:.4f} (STOP_MARKET) "
             f"| TP={tp_price:.4f} ({tp_type_lbl}) | Size={real_qty} LINK (${real_notional:,.1f}, {leverage}x){tag}{tp_note}"
         )
         await send_telegram_message(
-            f"🚀 <b>{self._tag_prefix} [LIVE — LINK 30m] ĐÃ ĐẶT LỆNH {side} ({entry_type_lbl})</b>{tag}\n"
+            f"🚀 <b>{self._tag_prefix} [LIVE — LINK 30m] {action_lbl} {side} ({entry_type_lbl})</b>{tag}\n"
             f"<b>Entry ({entry_type_lbl}):</b> {fill_price:.4f}\n"
             f"<b>SL (STOP_MARKET):</b> {sl_price:.4f} (-{sl_pct*100:.1f}%)\n"
             f"<b>TP ({tp_type_lbl}):</b> {tp_price:.4f} (+{tp_pct*100:.0f}%)\n"
             f"<b>Notional:</b> ${real_notional:,.1f} ({leverage}x) | <b>Risk:</b> ${risk_usd:.2f}{tp_note}"
         )
-        return {"status": "ok", "mode": "LIVE", "trade_id": tid, "message": f"Đã đặt lệnh LIVE {side} ({entry_type_lbl}) @ {fill_price:.4f}"}
+        return {"status": "ok", "mode": "LIVE", "trade_id": tid, "message": f"Đã {'khớp' if entry_type_lbl == 'MARKET' else 'đặt'} lệnh LIVE {side} ({entry_type_lbl}) @ {fill_price:.4f}"}
 
     async def _check_unfilled_limit_invalidated(self, tr: LinkTrade, mark_p: float) -> Tuple[Optional[str], str]:
         """Kiểm tra lệnh chờ LIMIT LINKUSDT chưa khớp đã bị vô hiệu hóa do giá chạm vùng SL (-2%) hoặc TP (+24%) hay chưa.
@@ -879,6 +881,55 @@ class LinkTradingEngine:
                                 await send_telegram_message(
                                     f"🛡️ <b>{self._tag_prefix} [LIVE — LINK 30m] ĐÃ TỰ KHÔI PHỤC SL BỊ THIẾU</b>\n"
                                     f"<b>Side:</b> {tr.side} | <b>SL:</b> {tr.stop_loss:.4f} | <b>Size:</b> {pos['amount']} LINK"
+                                )
+                            else:
+                                self.log(f"[🚀 LIVE] 🚨 WATCHDOG KHÔNG THỂ khôi phục STOP_MARKET SL tại {tr.stop_loss:.4f}!", "ERROR")
+                                await send_telegram_message(
+                                    f"🚨 <b>{self._tag_prefix} [LIVE — LINK 30m] LỖI WATCHDOG: KHÔNG VÁ ĐƯỢC SL!</b>\n"
+                                    f"<b>Side:</b> {tr.side} | <b>SL mục tiêu:</b> {tr.stop_loss:.4f} | <b>Mark:</b> {mark_p:.4f}\n"
+                                    f"<i>Vui lòng kiểm tra Binance ngay!</i>"
+                                )
+                        else:
+                            # Kiểm tra kép (1.0s) đảm bảo xác suất cắt nhầm = 0% trước khi đóng khẩn MARKET
+                            await asyncio.sleep(1.0)
+                            ords2 = await self.exchange.get_link_open_orders()
+                            pos2 = None
+                            try:
+                                pos2 = await self.exchange.get_link_position(allow_reset=False)
+                            except Exception:
+                                pos2 = None
+                            still_no_sl = False
+                            mark2 = mark_p
+                            if ords2.get("ok") and pos2 is not None and pos2.get("side") == tr.side:
+                                mark2 = float(pos2.get("mark_price") or mark_p)
+                                std2 = [o for o in ords2.get("standard", []) if o.get("positionSide", "BOTH") in (pos_side, "BOTH")]
+                                alg2 = [a for a in ords2.get("algo", []) if a.get("positionSide", "BOTH") in (pos_side, "BOTH")]
+                                has_sl2 = (
+                                    any(a.get("orderType") == "STOP_MARKET" for a in alg2)
+                                    or any(str(o.get("type", "")).upper() == "STOP_MARKET" for o in std2)
+                                )
+                                still_breached = (
+                                    (tr.side == "LONG" and mark2 > 0 and mark2 <= tr.stop_loss)
+                                    or (tr.side == "SHORT" and mark2 > 0 and mark2 >= tr.stop_loss)
+                                )
+                                still_no_sl = (not has_sl2) and still_breached
+
+                            if still_no_sl:
+                                _, em_note = await self.exchange.emergency_close_link()
+                                self.log(
+                                    f"[🚀 LIVE] 🚨 WATCHDOG KHẨN: Xác nhận kép mất SL & Mark ({mark2:.4f}) đã xuyên SL ({tr.stop_loss:.4f}) -> {em_note}",
+                                    "ERROR",
+                                )
+                                await send_telegram_message(
+                                    f"🚨 <b>{self._tag_prefix} [WATCHDOG ĐÓNG KHẨN — LINK 30m] MẤT SL & GIÁ ĐÃ XUYÊN SL!</b>\n"
+                                    f"<b>Side:</b> {tr.side} | <b>Mark:</b> {mark2:.4f} | <b>SL DB:</b> {tr.stop_loss:.4f}\n"
+                                    f"<b>Hành động:</b> {em_note}"
+                                )
+                                return
+                            else:
+                                self.log(
+                                    f"[🚀 LIVE] ⚠️ WATCHDOG kiểm tra kép thấy SL đã có hoặc giá chưa xuyên mốc SL ({tr.stop_loss:.4f}) -> không đóng khẩn.",
+                                    "WARNING",
                                 )
                 except Exception as e_heal:
                     self.log(f"[LIVE] Cảnh báo khi kiểm tra đồng bộ SL/TP: {e_heal}", "WARNING")
