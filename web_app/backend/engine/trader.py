@@ -139,6 +139,7 @@ class TradingEngine:
         entry_price = float(df["close"].iloc[-2])
 
         tp2_price = 0.0
+        raw_st_sl = 0.0
         if strategy == "XRP":
             if side == 'LONG':
                 sl_price = entry_price * (1 - 0.0055)
@@ -152,13 +153,21 @@ class TradingEngine:
         elif strategy == "SOL":
             from engine.strategies.sol_supertrend import get_sol_sl_prices
             lb, ub = get_sol_sl_prices(df)
+            raw_st_sl = float(lb if side == 'LONG' else ub)
+            if raw_st_sl <= 0:
+                self.log(f"[{symbol}] Invalid raw Supertrend SL: {raw_st_sl}", "ERROR")
+                return
+            # Sizing 1R giữ nguyên theo đường Supertrend gốc (khớp 100% backtest & quản trị rủi ro Gói B)
+            risk_per_coin = abs(entry_price - raw_st_sl)
+            # SL cứng STOP_MARKET đặt sẵn ở lớp khiên phòng hộ sập VPS (+15% ngoài đường Supertrend)
+            # để râu nến 4H nhúng chạm Supertrend rồi rút chân KHÔNG bao giờ cắt lỗ oan!
+            SOL_SHIELD_BUFFER_PCT = 15.0
             if side == 'LONG':
-                sl_price = lb
+                sl_price = raw_st_sl * (1.0 - SOL_SHIELD_BUFFER_PCT / 100.0)
                 tp_price = 0.0 # SOL exits dynamically when trend flips
             else:
-                sl_price = ub
+                sl_price = raw_st_sl * (1.0 + SOL_SHIELD_BUFFER_PCT / 100.0)
                 tp_price = 0.0
-            risk_per_coin = abs(entry_price - sl_price)
         else:
             return
         # Fetch user-configured risk_pct and Virtual Wallet allocation
@@ -301,8 +310,9 @@ class TradingEngine:
 
         margin_needed = notional_value / max(1, required_leverage)
         borrowed_margin = max(0.0, margin_needed - virtual_balance)
+        sl_info_log = f"{sl_price:.4f} (Khiên ±15% ngoài ST {raw_st_sl:.4f})" if strategy == "SOL" else f"{sl_price}"
         self.log(
-            f"[{symbol}] Signal detected! Executing {side}. Entry: {entry_price}, SL: {sl_price}, TP: {tp_price}, "
+            f"[{symbol}] Signal detected! Executing {side}. Entry: {entry_price}, SL: {sl_info_log}, TP: {tp_price}, "
             f"Size: {position_size:.4f} | Notional: ${notional_value:,.2f} | Leverage: {required_leverage}x (Tier Max {target_bracket['max_lev']}x) | "
             f"Virtual Balance: ${virtual_balance:.2f} [{alloc_pct:.0f}%] | Free Margin: ${free_balance:.2f}"
             + (f" (Mượn tạm ${borrowed_margin:.2f} ký quỹ nhàn rỗi)" if borrowed_margin > 0 else "")
@@ -371,12 +381,16 @@ class TradingEngine:
         )
         saved_entry = float(entry_order.get('_fill_price') or entry_price) if isinstance(entry_order, dict) else entry_price
         used_order_type = (entry_order.get('_order_type') if isinstance(entry_order, dict) else None) or "limit"
+        sl_msg_line = (
+            f"<b>Stop Loss (Khiên ±15%):</b> {sl_price:.4f} <i>(Supertrend gốc: {raw_st_sl:.4f})</i>"
+            if strategy == "SOL" else f"<b>Stop Loss:</b> {sl_price:.4f}"
+        )
         message = (
             f"🚀 <b>{self._tag_prefix} {strategy} SIGNAL DETECTED</b>{tag}\n\n"
             f"<b>Pair:</b> {symbol}\n"
             f"<b>Side:</b> {side} ({used_order_type.upper()})\n"
             f"<b>Entry:</b> {saved_entry:.4f}\n"
-            f"<b>Stop Loss:</b> {sl_price:.4f}\n"
+            f"{sl_msg_line}\n"
             f"{tp_line}\n"
             f"<b>Volume (Notional):</b> ${notional_value:,.2f} ({actual_leverage}x)\n"
             f"<b>Risk:</b> {current_risk_pct}%{tp_warn}"
