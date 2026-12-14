@@ -1690,7 +1690,13 @@ class TradingEngine:
                 c_p = det.get('close', 0.0)
                 trend_cur = det.get('trend', 'UNKNOWN')
                 sl_p = det.get('sl', 0.0)
-                self.log(f"[SOL 4h] Close: {c_p:.2f} | Supertrend: {trend_cur} (SL: {sl_p:.2f}) | Tín hiệu đảo chiều: {signal} [Bar {bar_utc} UTC]")
+                bars_since_flip = det.get('bars_since_flip', 999)
+                if not isinstance(bars_since_flip, int) or bars_since_flip < 0:
+                    bars_since_flip = 999
+                self.log(
+                    f"[SOL 4h] Close: {c_p:.2f} | Supertrend: {trend_cur} (SL: {sl_p:.2f}, giữ {bars_since_flip} nến) "
+                    f"| Tín hiệu đảo chiều: {signal} [Bar {bar_utc} UTC]"
+                )
                 self.last_evaluated_candle_ms["SOL"] = last_time
                 
                 if signal in ["LONG", "SHORT"] and self.last_trade_time.get("SOL") != last_time:
@@ -1700,15 +1706,20 @@ class TradingEngine:
                     db_s2.close()
                     sol_tasks = []
                     if self.is_running:
-                        self.log(f"SOL Supertrend flipped to {signal}! Atomically closing existing position and opening new...")
-                        self.last_sol_shield_check_ts = 0
-                        sol_tasks.append(
-                            self.execute_trade(
-                                "SOL/USDT", "SOL", configured_risk, sol_df, 1.0,
-                                side=signal, skip_pre_close=False,
-                                pre_close_reason=f"Đảo chiều Supertrend 4H sang {signal}",
+                        if await self._sol_already_aligned_for_signal(self, signal, last_time):
+                            self.log(
+                                f"[SOL 4h] 🛡️ Bỏ qua đảo chiều lặp sang {signal} (đã khớp vị thế/lệnh {signal} cho nến Bar {bar_utc} UTC trước đó)."
                             )
-                        )
+                        else:
+                            self.log(f"SOL Supertrend flipped to {signal}! Atomically closing existing position and opening new...")
+                            self.last_sol_shield_check_ts = 0
+                            sol_tasks.append(
+                                self.execute_trade(
+                                    "SOL/USDT", "SOL", configured_risk, sol_df, 1.0,
+                                    side=signal, skip_pre_close=False,
+                                    pre_close_reason=f"Đảo chiều Supertrend 4H sang {signal}",
+                                )
+                            )
                     if (
                         self.account_id == 1
                         and self.mirror_trader is not None
@@ -1717,28 +1728,58 @@ class TradingEngine:
                         and self.mirror_trader.exchange.api_key
                         and self.mirror_trader.exchange.secret_key
                     ):
-                        self.mirror_trader.last_sol_shield_check_ts = 0
-                        sol_tasks.append(
-                            self.mirror_trader.execute_trade(
-                                "SOL/USDT", "SOL", configured_risk, sol_df, 1.0,
-                                side=signal, skip_pre_close=False,
-                                pre_close_reason=f"Đảo chiều Supertrend 4H sang {signal}",
+                        if await self._sol_already_aligned_for_signal(self.mirror_trader, signal, last_time):
+                            self.mirror_trader.log(
+                                f"[SOL 4h] 🛡️ Bỏ qua đảo chiều lặp sang {signal} (đã khớp vị thế/lệnh {signal} cho nến Bar {bar_utc} UTC trước đó)."
                             )
-                        )
+                        else:
+                            self.mirror_trader.last_sol_shield_check_ts = 0
+                            sol_tasks.append(
+                                self.mirror_trader.execute_trade(
+                                    "SOL/USDT", "SOL", configured_risk, sol_df, 1.0,
+                                    side=signal, skip_pre_close=False,
+                                    pre_close_reason=f"Đảo chiều Supertrend 4H sang {signal}",
+                                )
+                            )
                     if sol_tasks:
                         res_sol = await asyncio.gather(*sol_tasks, return_exceptions=True)
                         for r_err in res_sol:
                             if isinstance(r_err, Exception):
                                 self.log(f"[SOL 4h] Lỗi cô lập trong luồng đảo chiều song song: {r_err}", "ERROR")
                 else:
-                    # Nếu xu hướng vẫn giữ nguyên, kích hoạt kiểm tra kéo SL phòng hộ +15% ngay khi đóng nến 4H cho cả 2 nick
-                    self.last_sol_shield_check_ts = 0
-                    try:
-                        await self.manage_open_trades()
-                    except Exception as e_s4:
-                        self.log(f"[SOL 4h] Cảnh báo phụ khi đồng bộ SL phòng hộ sau đóng nến: {e_s4}", "WARNING")
+                    # Đối soát trạng thái ngược trend (Bug #6): phòng trường hợp lag/outage >60p làm lỡ đúng cây nến lật chiều
+                    mismatch_1 = False
+                    mismatch_2 = False
+                    if trend_cur in ("LONG", "SHORT"):
+                        try:
+                            mismatch_1 = await self._handle_sol_trend_mismatch(
+                                self, trend_cur, bars_since_flip, sol_df, configured_risk, bar_utc
+                            )
+                        except Exception as e_mm1:
+                            self.log(f"[SOL 4h] Lỗi đối soát ngược trend Nick 1: {e_mm1}", "ERROR")
+                        if (
+                            self.account_id == 1
+                            and self.mirror_trader is not None
+                            and self.mirror_trader.exchange.api_key
+                            and self.mirror_trader.exchange.secret_key
+                        ):
+                            try:
+                                mismatch_2 = await self._handle_sol_trend_mismatch(
+                                    self.mirror_trader, trend_cur, bars_since_flip, sol_df, configured_risk, bar_utc
+                                )
+                            except Exception as e_mm2:
+                                self.log(f"[SOL 4h] [NICK 2] Lỗi đối soát ngược trend: {e_mm2}", "ERROR")
+
+                    # Nếu xu hướng vẫn khớp (không xảy ra xử lý ngược trend), kéo SL phòng hộ +15% ngay khi đóng nến 4H
+                    if not mismatch_1:
+                        self.last_sol_shield_check_ts = 0
+                        try:
+                            await self.manage_open_trades()
+                        except Exception as e_s4:
+                            self.log(f"[SOL 4h] Cảnh báo phụ khi đồng bộ SL phòng hộ sau đóng nến: {e_s4}", "WARNING")
                     if (
-                        self.account_id == 1
+                        not mismatch_2
+                        and self.account_id == 1
                         and self.mirror_trader is not None
                         and self.mirror_trader.exchange.api_key
                         and self.mirror_trader.exchange.secret_key
@@ -1755,6 +1796,220 @@ class TradingEngine:
         except Exception as e:
             self.log(f"Error in engine loop: {e}", "ERROR")
             return False
+
+    async def _sol_already_aligned_for_signal(self, eng: "TradingEngine", signal: str, bar_open_ms: int) -> bool:
+        """Kiểm tra idempotent (chống mở trùng nếu bot-sol vừa restart trong 5 phút đầu sau khi đã đảo chiều):
+        Trả True nếu tài khoản đã có vị thế thật cùng chiều, hoặc đã treo lệnh LIMIT vào cùng chiều,
+        hoặc DB đã ghi nhận lệnh cùng chiều kể từ lúc đóng cây nến bar_open_ms.
+        """
+        if signal not in ("LONG", "SHORT"):
+            return False
+        has_keys = bool(eng.exchange.api_key and eng.exchange.secret_key)
+        if has_keys:
+            try:
+                live_pos = await eng.exchange.get_symbol_position("SOL/USDT", allow_reset=False)
+                if live_pos is not None and str(live_pos.get("side") or "").upper() == signal:
+                    return True
+            except Exception:
+                pass
+            try:
+                live_ords = await eng.exchange.get_symbol_open_orders("SOL/USDT")
+                if live_ords.get("ok"):
+                    expected_side = "BUY" if signal == "LONG" else "SELL"
+                    for o in live_ords.get("standard", []):
+                        if (
+                            str(o.get("type") or "").upper() == "LIMIT"
+                            and str(o.get("side") or "").upper() == expected_side
+                            and str(o.get("positionSide") or "BOTH").upper() in (signal, "BOTH")
+                        ):
+                            return True
+            except Exception:
+                pass
+
+        try:
+            bar_close_epoch = (bar_open_ms + 14400 * 1000) / 1000.0
+            db_chk = SessionLocal()
+            try:
+                latest_t = (
+                    db_chk.query(Trade)
+                    .filter(
+                        Trade.account_id == eng.account_id,
+                        Trade.symbol == "SOL/USDT",
+                        Trade.side == signal,
+                    )
+                    .order_by(Trade.id.desc())
+                    .first()
+                )
+                if latest_t is not None and latest_t.entry_time is not None:
+                    # Trade.entry_time lưu bằng datetime.now() (local time) -> dùng .timestamp() đồng bộ với phần còn lại của trader.py
+                    et_epoch = latest_t.entry_time.timestamp()
+                    if et_epoch >= bar_close_epoch - 60.0:
+                        return True
+            finally:
+                db_chk.close()
+        except Exception:
+            pass
+        return False
+
+    async def _handle_sol_trend_mismatch(
+        self,
+        eng: "TradingEngine",
+        trend_cur: str,
+        bars_since_flip: int,
+        sol_df: pd.DataFrame,
+        configured_risk: float,
+        bar_utc: str,
+        source_label: str = "đóng nến 4H",
+    ) -> bool:
+        """Đối soát trạng thái sau khi đóng nến 4H (hoặc lúc khởi động bot-sol):
+        Nếu tài khoản đang giữ vị thế thật SOL/USDT ngược chiều với Supertrend 4H hiện tại (do lag/outage >60p
+        làm lỡ đúng cây nến lật màu):
+        - Nếu lỡ <= 2 nến (<= 8-12h): đóng vị thế ngược & đảo chiều sang trend_cur (kèm cảnh báo Telegram).
+        - Nếu lỡ > 2 nến (outage quá lâu): CHỈ đóng khẩn vị thế ngược bảo toàn vốn/lãi, KHÔNG đuổi sóng muộn!
+        - Nếu tài khoản phẳng (không có vị thế) hoặc vị thế đang CÙNG chiều trend_cur: KHÔNG làm gì cả!
+        """
+        if trend_cur not in ("LONG", "SHORT"):
+            return False
+        if not (eng.exchange.api_key and eng.exchange.secret_key):
+            return False
+
+        live_pos = await eng.exchange.get_symbol_position("SOL/USDT", allow_reset=False)
+        if live_pos is None:
+            return False
+
+        open_side = str(live_pos.get("side") or "").upper()
+        if open_side not in ("LONG", "SHORT") or open_side == trend_cur:
+            return False
+
+        # Xác nhận kép sau 0.5s để loại trừ 100% tình huống vị thế đang được đóng dở
+        await asyncio.sleep(0.5)
+        live_pos2 = await eng.exchange.get_symbol_position("SOL/USDT", allow_reset=False)
+        if live_pos2 is None or str(live_pos2.get("side") or "").upper() != open_side:
+            return False
+
+        amt_live = float(live_pos2.get("amount") or 0.0)
+        entry_live = float(live_pos2.get("entry_price") or 0.0)
+        close_px = float(sol_df["close"].iloc[-2]) if len(sol_df) >= 2 else 0.0
+        safe_bars = bars_since_flip if isinstance(bars_since_flip, int) and bars_since_flip >= 0 else 999
+
+        # Nếu bot đang ở chế độ TẠM DỪNG (STOPPED) hoặc Mirror Nick 2 đang TẮT: chỉ cảnh báo, không tự đặt lệnh
+        if not eng.is_running:
+            warn_paused = (
+                f"⚠️ <b>{eng._tag_prefix} [SOL 4H] PHÁT HIỆN VỊ THẾ NGƯỢC TREND NHƯNG BOT ĐANG TẮT!</b>\n\n"
+                f"<b>Vị thế đang mở:</b> {open_side} {amt_live} SOL (Entry: {entry_live:.2f})\n"
+                f"<b>Supertrend 4H hiện tại:</b> {trend_cur} (đã lật {safe_bars} nến trước | Bar {bar_utc} UTC)\n"
+                f"<b>Giá đóng nến 4H:</b> {close_px:.2f}\n"
+                f"<i>Bot đang TẠM DỪNG nên không tự đóng/đảo chiều — vui lòng kiểm tra Binance ngay!</i>"
+            )
+            eng.log(
+                f"[SOL 4h] ⚠️ Phát hiện vị thế {open_side} ngược Supertrend {trend_cur} (lỡ {safe_bars} nến, {source_label}) nhưng bot đang TẮT!",
+                "WARNING",
+            )
+            await send_telegram_message(warn_paused)
+            return False
+
+        if safe_bars <= 2:
+            eng.log(
+                f"[SOL 4h] 🛡️ PHÁT HIỆN NGƯỢC TREND ({source_label}): đang giữ {open_side} {amt_live} SOL "
+                f"nhưng Supertrend 4H đã là {trend_cur} (lỡ {safe_bars} nến) -> Tự động đóng {open_side} & đảo chiều sang {trend_cur}!",
+                "WARNING",
+            )
+            alert_rev = (
+                f"🛡️ <b>{eng._tag_prefix} [SOL 4H] KHÔI PHỤC LỠ NẾN ĐẢO CHIỀU SUPERTREND!</b>\n\n"
+                f"<b>Nguyên nhân:</b> Phát hiện lúc {source_label} (Bar {bar_utc} UTC) vị thế đang ngược trend (lỡ {safe_bars} nến 4H)\n"
+                f"<b>Vị thế cũ:</b> {open_side} {amt_live} SOL (Entry: {entry_live:.2f})\n"
+                f"<b>Xu hướng mới:</b> {trend_cur} | Close 4H: {close_px:.2f}\n"
+                f"<b>Hành động:</b> Đóng sạch {open_side} & đảo chiều sang {trend_cur} ngay lập tức!"
+            )
+            await send_telegram_message(alert_rev)
+            eng.last_sol_shield_check_ts = 0
+            await eng.execute_trade(
+                "SOL/USDT",
+                "SOL",
+                configured_risk,
+                sol_df,
+                1.0,
+                side=trend_cur,
+                tag=f" (🛡️ Khôi phục lỡ nến lật {safe_bars} cây)",
+                skip_pre_close=False,
+                pre_close_reason=f"Khôi phục đảo chiều Supertrend 4H (lỡ {safe_bars} nến) sang {trend_cur}",
+            )
+            return True
+
+        # Trường hợp outage quá lâu (> 2 nến = > 8-12h): CHỈ đóng khẩn vị thế ngược trend, KHÔNG đuổi sóng muộn!
+        eng.log(
+            f"[SOL 4h] 🚨 PHÁT HIỆN NGƯỢC TREND QUÁ LÂU ({source_label}): đang giữ {open_side} {amt_live} SOL "
+            f"nhưng Supertrend 4H đã lật sang {trend_cur} từ {safe_bars} nến trước (> 2) -> CHỈ đóng khẩn bảo toàn vốn, KHÔNG đuổi sóng!",
+            "ERROR",
+        )
+        async with eng._trade_lock:
+            em_ok, em_note = await eng.exchange.emergency_close_symbol("SOL/USDT")
+            if em_ok:
+                await eng._finalize_closed_trades_in_db(
+                    "SOL/USDT",
+                    reason_note=f"Bảo vệ vốn: đóng vị thế ngược Supertrend 4H ({open_side} vs {trend_cur}, lỡ {safe_bars} nến)",
+                )
+        icon_em = "🛡️" if em_ok else "🚨"
+        alert_close = (
+            f"{icon_em} <b>{eng._tag_prefix} [SOL 4H] BẢO VỆ VỐN: ĐÓNG VỊ THẾ NGƯỢC SUPERTREND!</b>\n\n"
+            f"<b>Nguyên nhân:</b> Phát hiện lúc {source_label} (Bar {bar_utc} UTC) đã lỡ nến lật chiều {safe_bars} cây (&gt; 2 nến)\n"
+            f"<b>Vị thế ngược chiều:</b> {open_side} {amt_live} SOL (Entry: {entry_live:.2f})\n"
+            f"<b>Supertrend 4H hiện tại:</b> {trend_cur} | Close 4H: {close_px:.2f}\n"
+            f"<b>Hành động:</b> CHỈ đóng vị thế cũ, KHÔNG đuổi sóng muộn.\n"
+            f"<b>Kết quả:</b> {em_note}"
+        )
+        await send_telegram_message(alert_close)
+        return True
+
+    async def check_sol_startup_mismatch(self):
+        """Chạy 1 lần ngay khi bot-sol khởi động (sau 5 phút đầu của cây nến 4H) để phát hiện tức thì
+        nếu VPS vừa sập/bảo trì xuyên qua giờ đóng nến 4H làm vị thế đang mở bị ngược Supertrend!
+        KHÔNG bao giờ mở lệnh mới cho tài khoản đang phẳng; KHÔNG đụng chạm nếu vị thế đã khớp trend!
+        """
+        from engine.strategies.sol_supertrend import check_sol_signal
+        sol_raw = await self.exchange.fetch_ohlcv("SOL/USDT", "4h", 500, fresh=True)
+        if not sol_raw or len(sol_raw) < 50:
+            self.log("[SOL 4h] Cảnh báo khởi động: không đủ dữ liệu nến 4H để đối soát trend.", "WARNING")
+            return False
+
+        sol_df = pd.DataFrame(sol_raw, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+        sol_df = sol_df.drop_duplicates(subset=['timestamp']).sort_values('timestamp').reset_index(drop=True)
+        _, det = check_sol_signal(sol_df, return_details=True)
+        trend_cur = det.get('trend', 'UNKNOWN')
+        bars_since_flip = det.get('bars_since_flip', 999)
+        if not isinstance(bars_since_flip, int) or bars_since_flip < 0:
+            bars_since_flip = 999
+        last_time = int(sol_df["timestamp"].iloc[-2])
+        bar_utc = datetime.fromtimestamp(last_time / 1000, tz=timezone.utc).strftime("%d/%m %H:%M")
+
+        if trend_cur not in ("LONG", "SHORT"):
+            return False
+
+        db = SessionLocal()
+        try:
+            st = db.query(Settings).first()
+            configured_risk = float(st.risk_pct) if st and st.risk_pct is not None else 10.0
+        finally:
+            db.close()
+
+        handled_1 = await self._handle_sol_trend_mismatch(
+            self, trend_cur, bars_since_flip, sol_df, configured_risk, bar_utc, source_label="khởi động bot-sol"
+        )
+        handled_2 = False
+        if (
+            self.account_id == 1
+            and self.mirror_trader is not None
+            and self.mirror_trader.exchange.api_key
+            and self.mirror_trader.exchange.secret_key
+        ):
+            handled_2 = await self._handle_sol_trend_mismatch(
+                self.mirror_trader, trend_cur, bars_since_flip, sol_df, configured_risk, bar_utc, source_label="khởi động bot-sol"
+            )
+        if not handled_1 and not handled_2:
+            self.log(
+                f"[SOL 4h] ✅ Đối soát khởi động OK: không có vị thế ngược Supertrend 4H ({trend_cur}, giữ {bars_since_flip} nến, Bar {bar_utc} UTC)."
+            )
+        return handled_1 or handled_2
 
     def stop(self):
         self.is_running = False

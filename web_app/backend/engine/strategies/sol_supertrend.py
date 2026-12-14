@@ -55,10 +55,17 @@ def check_sol_signal(df: pd.DataFrame, return_details: bool = False):
     elif trend[i] == -1 and trend[i-1] == 1:
         signal = "SHORT"
         
+    bars_since_flip = 0
+    k = i
+    while k > 0 and trend[k - 1] == trend[i]:
+        bars_since_flip += 1
+        k -= 1
+
     details = {
         'trend': 'LONG' if trend[i] == 1 else 'SHORT',
         'close': float(c[i]),
-        'sl': float(final_lb[i] if trend[i] == 1 else final_ub[i])
+        'sl': float(final_lb[i] if trend[i] == 1 else final_ub[i]),
+        'bars_since_flip': int(bars_since_flip),
     }
     return (signal, details) if return_details else signal
 
