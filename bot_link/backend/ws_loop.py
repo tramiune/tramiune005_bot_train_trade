@@ -61,6 +61,29 @@ async def _sync_clock_offset_ms() -> int:
 async def link_30m_loop():
     print(f"[LINK 30m] Initializing standalone loop for {SYMBOL} {TIMEFRAME} (starts STOPPED)...")
     await verify_futures_source()
+
+    # Xác minh sẵn Hedge Mode cho cả Nick 1 & Nick 2 ngay lúc khởi động (tách khối độc lập)
+    try:
+        if trader_instance.exchange.has_credentials:
+            await trader_instance.exchange.ensure_hedge_mode_known()
+            print(
+                f"[LINK 30m] Nick 1 hedge_mode={trader_instance.exchange.is_hedge_mode} "
+                f"(verified={trader_instance.exchange._hedge_mode_verified})",
+                flush=True,
+            )
+    except Exception as e_hm1:
+        print(f"[LINK 30m] Nick 1 startup hedge_mode check warning: {e_hm1}", flush=True)
+
+    try:
+        if mirror_trader.exchange.has_credentials:
+            await mirror_trader.exchange.ensure_hedge_mode_known()
+            print(
+                f"[LINK 30m] Nick 2 hedge_mode={mirror_trader.exchange.is_hedge_mode} "
+                f"(verified={mirror_trader.exchange._hedge_mode_verified})",
+                flush=True,
+            )
+    except Exception as e_hm2:
+        print(f"[LINK 30m] Nick 2 startup hedge_mode check warning: {e_hm2}", flush=True)
     try:
         await trader_instance.refresh_live_indicators()
     except Exception as e:

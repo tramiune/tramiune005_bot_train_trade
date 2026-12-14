@@ -71,6 +71,29 @@ async def binance_ws_loop():
         
     print(f"Starting {BOT_MODE} Bot Engine on {symbol} {interval}...")
     await verify_futures_source(symbol, interval)
+
+    # Xác minh sẵn Hedge Mode cho cả Nick 1 & Nick 2 ngay lúc khởi động (tách khối độc lập)
+    try:
+        if trader_instance.exchange.api_key and trader_instance.exchange.secret_key:
+            await trader_instance.exchange.ensure_hedge_mode_known()
+            print(
+                f"[{BOT_MODE}] Nick 1 hedge_mode={trader_instance.exchange.is_hedge_mode} "
+                f"(verified={trader_instance.exchange._hedge_mode_verified})",
+                flush=True,
+            )
+    except Exception as e_hm1:
+        print(f"[{BOT_MODE}] Nick 1 startup hedge_mode check warning: {e_hm1}", flush=True)
+
+    try:
+        if mirror_trader.exchange.api_key and mirror_trader.exchange.secret_key:
+            await mirror_trader.exchange.ensure_hedge_mode_known()
+            print(
+                f"[{BOT_MODE}] Nick 2 hedge_mode={mirror_trader.exchange.is_hedge_mode} "
+                f"(verified={mirror_trader.exchange._hedge_mode_verified})",
+                flush=True,
+            )
+    except Exception as e_hm2:
+        print(f"[{BOT_MODE}] Nick 2 startup hedge_mode check warning: {e_hm2}", flush=True)
     
     clock_offset_ms = await _sync_clock_offset_ms()
     last_clock_sync = time.time()

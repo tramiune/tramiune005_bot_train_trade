@@ -24,7 +24,9 @@ class LinkBinanceFutures:
             self.secret_key = os.getenv("BINANCE_SECRET_KEY", "").strip()
         else:
             self.secret_key = secret_key.strip()
-        self.is_hedge_mode: Optional[bool] = None
+        # Mặc định dự phòng Hedge Mode (True) cho 2 nick thực chiến; luôn xác minh lại qua Binance API
+        self.is_hedge_mode: bool = os.getenv("DEFAULT_HEDGE_MODE", "true").strip().lower() != "false"
+        self._hedge_mode_verified: bool = False
         self.last_error: Optional[str] = None
         self._last_reset_ts: float = 0.0
         self.exchange = self._build_exchange()
@@ -179,12 +181,29 @@ class LinkBinanceFutures:
         ]
 
     async def ensure_hedge_mode_known(self):
-        if self.is_hedge_mode is None and self.has_credentials:
+        """Verify Binance Hedge vs One-Way Mode with 3x retry.
+        - NEVER poisons is_hedge_mode=False on transient network errors!
+        - Keeps _hedge_mode_verified=False if all 3 attempts fail so the next call re-verifies with Binance.
+        """
+        if self._hedge_mode_verified or not self.has_credentials:
+            return
+        for attempt in range(1, 4):
             try:
                 res = await self.exchange.fapiPrivateGetPositionSideDual()
-                self.is_hedge_mode = bool(res.get("dualSidePosition", False))
-            except Exception:
-                self.is_hedge_mode = False
+                if isinstance(res, dict) and "dualSidePosition" in res:
+                    val = res.get("dualSidePosition")
+                    self.is_hedge_mode = (val.lower() == "true") if isinstance(val, str) else bool(val)
+                    self._hedge_mode_verified = True
+                    return
+            except Exception as e:
+                print(f"[LINK Exchange] ensure_hedge_mode_known attempt {attempt}/3 warning: {e}", flush=True)
+                if attempt < 3:
+                    await asyncio.sleep(0.4 * attempt)
+        print(
+            f"[LINK Exchange] Could not verify Hedge Mode after 3 attempts; keeping safe default "
+            f"is_hedge_mode={self.is_hedge_mode} (will retry verification on next call).",
+            flush=True,
+        )
 
     async def get_link_position(self) -> Optional[Dict]:
         """Return live open position strictly for LINKUSDT, or None if flat."""
@@ -234,9 +253,16 @@ class LinkBinanceFutures:
             return None
         close_side = "sell" if pos["side"] == "LONG" else "buy"
         close_amt = float(self.exchange.amount_to_precision(SYMBOL, pos["amount"]))
+        pos_side_raw = str(pos.get("position_side") or "BOTH").upper()
+        if pos_side_raw in ("LONG", "SHORT"):
+            self.is_hedge_mode = True
+            self._hedge_mode_verified = True
+        elif pos_side_raw == "BOTH":
+            self.is_hedge_mode = False
+            self._hedge_mode_verified = True
         params = {}
         if self.is_hedge_mode:
-            params["positionSide"] = pos["position_side"]
+            params["positionSide"] = pos_side_raw if pos_side_raw in ("LONG", "SHORT") else pos["side"]
         else:
             params["reduceOnly"] = True
         order = await self.exchange.create_order(SYMBOL, "market", close_side, close_amt, params=params)
@@ -483,13 +509,13 @@ class LinkBinanceFutures:
         entry_price: float = 0.0,
         sl_pct: float = 0.02,
         tp_pct: float = 0.24,
-        order_type: str = "limit",
+        order_type: str = "market",
     ) -> Optional[Dict]:
         """Execute LINK/USDT live trade on Binance USD-M Futures:
-        1) LIMIT entry at exact 30m signal close price (0% entry slippage, 0.02% Maker fee; optional MARKET mode)
-        2) STOP_MARKET hard SL at exact entry * (1 -/+ sl_pct), retried 3x;
+        1) MARKET entry (100% fill rate, zero missed V-bottom +12R trades; supports optional LIMIT mode)
+        2) STOP_MARKET hard SL at exact fill * (1 -/+ sl_pct), retried 3x;
            if SL fails after 3 retries -> emergency-cancels/closes LINKUSDT immediately (never leaves naked position!)
-        3) TAKE_PROFIT (Algo Conditional Limit) hard TP at exact entry * (1 +/- tp_pct) with trigger 0.20% ahead,
+        3) TAKE_PROFIT (Algo Conditional Limit) hard TP at exact fill * (1 +/- tp_pct) with trigger 0.20% ahead,
            retried 3x (0% TP slippage, 0.02% Maker fee, bypasses LINKUSDT PERCENT_PRICE +-10% filter;
            auto-falls back to TAKE_PROFIT_MARKET only if needed!)
         """
@@ -529,9 +555,9 @@ class LinkBinanceFutures:
 
             open_side = "buy" if side == "LONG" else "sell"
             close_side = "sell" if side == "LONG" else "buy"
-            ord_type = (order_type or "limit").lower()
+            ord_type = (order_type or "market").lower()
 
-            # 1. Entry Order (Default: LIMIT at exact signal close price; supports MARKET if requested)
+            # 1. Entry Order (Default: MARKET for 100% fill on V-bottoms; supports LIMIT if requested)
             entry_params = {}
             if self.is_hedge_mode:
                 entry_params["positionSide"] = side
@@ -541,10 +567,23 @@ class LinkBinanceFutures:
                     SYMBOL, "market", open_side, formatted_amount, params=entry_params
                 )
                 fill_price = float(entry_order.get("average") or entry_order.get("price") or 0.0)
+                filled_qty = float(entry_order.get("filled") or 0.0)
+                if fill_price <= 0 or filled_qty <= 0:
+                    pos = None
+                    for _ in range(3):
+                        await asyncio.sleep(0.25)
+                        pos = await self.get_link_position()
+                        if pos and pos.get("side") == side and pos.get("entry_price", 0.0) > 0:
+                            break
+                    if pos and pos.get("side") == side:
+                        if fill_price <= 0 and pos.get("entry_price", 0.0) > 0:
+                            fill_price = float(pos["entry_price"])
+                        if pos.get("amount", 0.0) > 0:
+                            filled_qty = float(pos["amount"])
                 if fill_price <= 0:
-                    await asyncio.sleep(0.25)
-                    pos = await self.get_link_position()
-                    fill_price = pos["entry_price"] if pos else (await self.fetch_mark_price() or formatted_entry)
+                    fill_price = (await self.fetch_mark_price()) or formatted_entry
+                if filled_qty > 0:
+                    formatted_amount = float(self.exchange.amount_to_precision(SYMBOL, filled_qty))
             else:
                 entry_order = await self.exchange.create_order(
                     SYMBOL, "limit", open_side, formatted_amount, formatted_entry, params=entry_params

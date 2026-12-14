@@ -17,7 +17,9 @@ class BinanceFutures:
         else:
             self.secret_key = secret_key.strip()
         self.testnet = os.getenv("TESTNET", "true").lower() == "true"
-        self.is_hedge_mode = None
+        # Mặc định dự phòng Hedge Mode (True) cho 2 nick thực chiến; luôn xác minh lại qua Binance API
+        self.is_hedge_mode = os.getenv("DEFAULT_HEDGE_MODE", "true").strip().lower() != "false"
+        self._hedge_mode_verified = False
         self.last_error = None
         self._last_reset_ts = 0.0
         self.exchange = self._build_exchange()
@@ -100,12 +102,29 @@ class BinanceFutures:
         return total_bal, free_bal
 
     async def ensure_hedge_mode_known(self):
-        if self.is_hedge_mode is None and self.api_key and self.secret_key:
+        """Verify Binance Hedge vs One-Way Mode with 3x retry.
+        - NEVER poisons is_hedge_mode=False on transient network errors!
+        - Keeps _hedge_mode_verified=False if all 3 attempts fail so the next call re-verifies with Binance.
+        """
+        if self._hedge_mode_verified or not (self.api_key and self.secret_key):
+            return
+        for attempt in range(1, 4):
             try:
                 res = await self.exchange.fapiPrivateGetPositionSideDual()
-                self.is_hedge_mode = bool(res.get('dualSidePosition', False))
-            except Exception:
-                self.is_hedge_mode = False
+                if isinstance(res, dict) and 'dualSidePosition' in res:
+                    val = res.get('dualSidePosition')
+                    self.is_hedge_mode = (val.lower() == 'true') if isinstance(val, str) else bool(val)
+                    self._hedge_mode_verified = True
+                    return
+            except Exception as e:
+                print(f"[BinanceFutures] ensure_hedge_mode_known attempt {attempt}/3 warning: {e}", flush=True)
+                if attempt < 3:
+                    await asyncio.sleep(0.4 * attempt)
+        print(
+            f"[BinanceFutures] Could not verify Hedge Mode after 3 attempts; keeping safe default "
+            f"is_hedge_mode={self.is_hedge_mode} (will retry verification on next call).",
+            flush=True,
+        )
 
     async def get_symbol_position(self, symbol: str):
         """Return live open position strictly for `symbol`, or None if flat (retries 1x on network blip)."""
@@ -342,12 +361,7 @@ class BinanceFutures:
         try:
             await self.load_markets()
             symbol_raw = symbol.replace('/', '')
-            if self.is_hedge_mode is None:
-                try:
-                    res = await self.exchange.fapiPrivateGetPositionSideDual()
-                    self.is_hedge_mode = res.get('dualSidePosition', False)
-                except Exception:
-                    self.is_hedge_mode = False
+            await self.ensure_hedge_mode_known()
                     
             # 1. Cancel all resting orders
             try:
@@ -364,12 +378,19 @@ class BinanceFutures:
                     if abs(amt) > 0:
                         close_side = 'sell' if amt > 0 else 'buy'
                         close_amt = float(self.exchange.amount_to_precision(symbol, abs(amt)))
+                        pos_side_raw = str(p.get('positionSide') or 'BOTH').upper()
+                        if pos_side_raw in ('LONG', 'SHORT'):
+                            self.is_hedge_mode = True
+                            self._hedge_mode_verified = True
+                        elif pos_side_raw == 'BOTH':
+                            self.is_hedge_mode = False
+                            self._hedge_mode_verified = True
                         params = {}
                         if self.is_hedge_mode:
-                            params['positionSide'] = p['positionSide']
+                            params['positionSide'] = pos_side_raw if pos_side_raw in ('LONG', 'SHORT') else ('LONG' if amt > 0 else 'SHORT')
                         else:
                             params['reduceOnly'] = True
-                        print(f"[{symbol}] Closing open {p['positionSide']} position of {close_amt} via MARKET {close_side}...")
+                        print(f"[{symbol}] Closing open {pos_side_raw} position of {close_amt} via MARKET {close_side}...")
                         await self.exchange.create_order(symbol, 'market', close_side, close_amt, params=params)
         except Exception as e:
             print(f"[{symbol}] Error closing position: {e}")
