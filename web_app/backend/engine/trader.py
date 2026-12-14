@@ -1,4 +1,5 @@
 import asyncio
+import math
 import os
 import time as _time_mod
 import pandas as pd
@@ -1521,53 +1522,73 @@ class TradingEngine:
                 self.log(f"Candle closed event received for {bot_mode}! Processing signals...")
                 signal, det = check_xrp_signal(xrp_df, return_details=True)
                 
-                # Bộ 3 lọc bảo vệ vốn:
+                # Bộ 3 lọc bảo vệ vốn (fail-closed: mặc định False, chỉ mở khi lấy đủ dữ liệu hợp lệ):
                 # 1. Ngược hướng SOL 1H EMA(20) (lấy 200 nến 1H): LONG cần SOL < EMA20, SHORT cần SOL >= EMA20
                 # 2. Ngược hướng XRP 1H EMA(100) (lấy 600 nến 1H): LONG cần XRP < EMA100, SHORT cần XRP >= EMA100
                 # 3. Chống bão giật râu: Biên độ 14 nến 5m của XRP (ATR14 %) <= 1.00%
                 xrp_close_ms = int(last_time) + 300_000
                 sol_1h_status_str = "N/A"
-                sol_1h_allow_long = True
-                sol_1h_allow_short = True
+                sol_1h_ok = False
+                sol_1h_allow_long = False
+                sol_1h_allow_short = False
                 sol_c1h = 0.0
                 sol_ema20_1h = 0.0
                 try:
                     sol_1h_closed = await self._fetch_verified_htf_closed_df("SOL/USDT", '1h', 200, xrp_close_ms, min_rows=20)
                     if sol_1h_closed is not None and len(sol_1h_closed) >= 20:
-                        sol_c1h = float(sol_1h_closed["close"].iloc[-1])
-                        sol_ema20_1h = float(sol_1h_closed["close"].ewm(span=20, adjust=False).mean().iloc[-1])
-                        sol_1h_allow_long = sol_c1h < sol_ema20_1h
-                        sol_1h_allow_short = sol_c1h >= sol_ema20_1h
-                        rel_sym = "<" if sol_c1h < sol_ema20_1h else ">="
-                        sol_1h_status_str = f"{sol_c1h:.2f}{rel_sym}EMA20({sol_ema20_1h:.2f})"
+                        c_val = float(sol_1h_closed["close"].iloc[-1])
+                        ema_val = float(sol_1h_closed["close"].ewm(span=20, adjust=False).mean().iloc[-1])
+                        if math.isfinite(c_val) and math.isfinite(ema_val) and c_val > 0 and ema_val > 0:
+                            sol_c1h = c_val
+                            sol_ema20_1h = ema_val
+                            sol_1h_ok = True
+                            sol_1h_allow_long = sol_c1h < sol_ema20_1h
+                            sol_1h_allow_short = sol_c1h >= sol_ema20_1h
+                            rel_sym = "<" if sol_c1h < sol_ema20_1h else ">="
+                            sol_1h_status_str = f"{sol_c1h:.2f}{rel_sym}EMA20({sol_ema20_1h:.2f})"
+                    if not sol_1h_ok:
+                        self.log("[XRP 5m] Cảnh báo thiếu/lỗi dữ liệu nến SOL 1H cho bộ lọc EMA20 -> khóa fail-closed.", "WARNING")
                 except Exception as e_sol:
-                    self.log(f"[XRP 5m] Cảnh báo không lấy được nến SOL 1H cho bộ lọc EMA20: {e_sol}", "WARNING")
+                    self.log(f"[XRP 5m] Cảnh báo không lấy được nến SOL 1H cho bộ lọc EMA20 -> khóa fail-closed: {e_sol}", "WARNING")
 
                 xrp_1h_status_str = "N/A"
-                xrp_1h_allow_long = True
-                xrp_1h_allow_short = True
+                xrp_1h_ok = False
+                xrp_1h_allow_long = False
+                xrp_1h_allow_short = False
                 xrp_c1h = 0.0
                 xrp_ema100_1h = 0.0
                 try:
                     xrp_1h_closed = await self._fetch_verified_htf_closed_df("XRP/USDT", '1h', 600, xrp_close_ms, min_rows=100)
                     if xrp_1h_closed is not None and len(xrp_1h_closed) >= 100:
-                        xrp_c1h = float(xrp_1h_closed["close"].iloc[-1])
-                        xrp_ema100_1h = float(xrp_1h_closed["close"].ewm(span=100, adjust=False).mean().iloc[-1])
-                        xrp_1h_allow_long = xrp_c1h < xrp_ema100_1h
-                        xrp_1h_allow_short = xrp_c1h >= xrp_ema100_1h
-                        rel_x = "<" if xrp_c1h < xrp_ema100_1h else ">="
-                        xrp_1h_status_str = f"{xrp_c1h:.4f}{rel_x}EMA100({xrp_ema100_1h:.4f})"
+                        c_val = float(xrp_1h_closed["close"].iloc[-1])
+                        ema_val = float(xrp_1h_closed["close"].ewm(span=100, adjust=False).mean().iloc[-1])
+                        if math.isfinite(c_val) and math.isfinite(ema_val) and c_val > 0 and ema_val > 0:
+                            xrp_c1h = c_val
+                            xrp_ema100_1h = ema_val
+                            xrp_1h_ok = True
+                            xrp_1h_allow_long = xrp_c1h < xrp_ema100_1h
+                            xrp_1h_allow_short = xrp_c1h >= xrp_ema100_1h
+                            rel_x = "<" if xrp_c1h < xrp_ema100_1h else ">="
+                            xrp_1h_status_str = f"{xrp_c1h:.4f}{rel_x}EMA100({xrp_ema100_1h:.4f})"
+                    if not xrp_1h_ok:
+                        self.log("[XRP 5m] Cảnh báo thiếu/lỗi dữ liệu nến XRP 1H cho bộ lọc EMA100 -> khóa fail-closed.", "WARNING")
                 except Exception as e_x1h:
-                    self.log(f"[XRP 5m] Cảnh báo không lấy được nến XRP 1H cho bộ lọc EMA100: {e_x1h}", "WARNING")
+                    self.log(f"[XRP 5m] Cảnh báo không lấy được nến XRP 1H cho bộ lọc EMA100 -> khóa fail-closed: {e_x1h}", "WARNING")
 
                 xrp_atr14_pct = 0.0
-                xrp_atr_allow = True
+                xrp_atr_ok = False
+                xrp_atr_allow = False
                 try:
                     rng_pct_s = (xrp_df["high"] - xrp_df["low"]) / xrp_df["close"] * 100.0
-                    xrp_atr14_pct = float(rng_pct_s.rolling(14).mean().iloc[-2])
-                    xrp_atr_allow = xrp_atr14_pct <= 1.00
+                    atr_val = float(rng_pct_s.rolling(14).mean().iloc[-2])
+                    if math.isfinite(atr_val) and atr_val >= 0.0:
+                        xrp_atr14_pct = atr_val
+                        xrp_atr_ok = True
+                        xrp_atr_allow = xrp_atr14_pct <= 1.00
+                    else:
+                        self.log(f"[XRP 5m] Cảnh báo ATR14 5m không hợp lệ ({atr_val}) -> khóa fail-closed.", "WARNING")
                 except Exception as e_atr:
-                    self.log(f"[XRP 5m] Cảnh báo lỗi tính ATR14 5m: {e_atr}", "WARNING")
+                    self.log(f"[XRP 5m] Cảnh báo lỗi tính ATR14 5m -> khóa fail-closed: {e_atr}", "WARNING")
 
                 # Chi tiết tính toán thực tế cho nến vừa đóng (kèm mốc giờ nến UTC để đối soát 0% sót nến)
                 bar_utc = datetime.fromtimestamp(last_time / 1000, tz=timezone.utc).strftime("%H:%M")
@@ -1576,9 +1597,10 @@ class TradingEngine:
                 rsi_v = det.get('rsi', 0.0)
                 vr = det.get('vol_ratio', 0.0)
                 diff_pct = ((c_p - low_b) / c_p * 100) if c_p > 0 else 0.0
+                atr_log_str = f"{xrp_atr14_pct:.2f}%" if xrp_atr_ok else "N/A"
                 self.log(
                     f"[XRP 5m] Close: {c_p:.4f} | Dải dưới NW: {low_b:.4f} ({diff_pct:+.2f}%) | "
-                    f"RSI: {rsi_v:.1f} | Vol: {vr:.2f}x | ATR14: {xrp_atr14_pct:.2f}% (<=1%) | "
+                    f"RSI: {rsi_v:.1f} | Vol: {vr:.2f}x | ATR14: {atr_log_str} (<=1%) | "
                     f"SOL1H: {sol_1h_status_str} | XRP1H: {xrp_1h_status_str} | Tín hiệu: {signal} [Bar {bar_utc} UTC]"
                 )
                 self.last_evaluated_candle_ms["XRP"] = last_time
@@ -1595,15 +1617,21 @@ class TradingEngine:
                     db_chk.close()
 
                     reasons_blocked = []
-                    if signal == "LONG" and not sol_1h_allow_long:
+                    if not sol_1h_ok:
+                        reasons_blocked.append("Thiếu/lỗi dữ liệu SOL 1H EMA20 (fail-closed bảo vệ vốn)")
+                    elif signal == "LONG" and not sol_1h_allow_long:
                         reasons_blocked.append(f"SOL 1H (${sol_c1h:.2f}) >= EMA20 (${sol_ema20_1h:.2f})")
                     elif signal == "SHORT" and not sol_1h_allow_short:
                         reasons_blocked.append(f"SOL 1H (${sol_c1h:.2f}) < EMA20 (${sol_ema20_1h:.2f})")
-                    if signal == "LONG" and not xrp_1h_allow_long:
+                    if not xrp_1h_ok:
+                        reasons_blocked.append("Thiếu/lỗi dữ liệu XRP 1H EMA100 (fail-closed bảo vệ vốn)")
+                    elif signal == "LONG" and not xrp_1h_allow_long:
                         reasons_blocked.append(f"XRP 1H (${xrp_c1h:.4f}) >= EMA100 (${xrp_ema100_1h:.4f})")
                     elif signal == "SHORT" and not xrp_1h_allow_short:
                         reasons_blocked.append(f"XRP 1H (${xrp_c1h:.4f}) < EMA100 (${xrp_ema100_1h:.4f})")
-                    if not xrp_atr_allow:
+                    if not xrp_atr_ok:
+                        reasons_blocked.append("Thiếu/lỗi dữ liệu XRP 5m ATR14 (fail-closed bảo vệ vốn)")
+                    elif not xrp_atr_allow:
                         reasons_blocked.append(f"Bão giá XRP 5m ATR14 = {xrp_atr14_pct:.2f}% > 1.00%")
 
                     if reasons_blocked:
