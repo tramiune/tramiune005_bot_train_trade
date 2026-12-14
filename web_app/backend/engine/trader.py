@@ -862,20 +862,47 @@ class TradingEngine:
                     init_sz = float(trade.size or cur_amt)
                     tp1_px = entry_p * (1.175 if trade.side == 'LONG' else 0.825)
                     tp2_px = entry_p * (1.335 if trade.side == 'LONG' else 0.665)
+                    expected_entry_side = 'BUY' if trade.side == 'LONG' else 'SELL'
+                    has_entry_limit_wd = any(
+                        o.get('type') == 'LIMIT'
+                        and o.get('side') == expected_entry_side
+                        and o.get('positionSide', 'BOTH') in (pos_side, 'BOTH')
+                        for o in std_ords
+                    )
+                    cur_sl_wd = float(trade.stop_loss or 0.0)
+                    is_stage2_sl_wd = (
+                        (cur_sl_wd >= entry_p * 1.10)
+                        if trade.side == 'LONG'
+                        else (0 < cur_sl_wd <= entry_p * 0.90)
+                    )
+                    near_or_past_tp1_wd = (
+                        (mark_p >= entry_p * 1.165)
+                        if trade.side == 'LONG'
+                        else (0 < mark_p <= entry_p * 0.835)
+                    )
+                    # Chỉ coi là đã chốt TP1 khi SL đã sang Nấc 2, hoặc (không còn lệnh LIMIT chờ + size <= 65% + giá đã chạm sát TP1 >= 16.5%)
+                    tp1_already_done_wd = is_stage2_sl_wd or (
+                        (not has_entry_limit_wd) and cur_amt <= init_sz * 0.65 and near_or_past_tp1_wd
+                    )
                     healed_any = False
-                    if cur_amt > init_sz * 0.65:
+                    if not tp1_already_done_wd:
                         safe_tp1 = ((trade.side == 'LONG' and mark_p < tp1_px) or (trade.side == 'SHORT' and mark_p > tp1_px)) if mark_p > 0 else True
                         safe_tp2 = ((trade.side == 'LONG' and mark_p < tp2_px) or (trade.side == 'SHORT' and mark_p > tp2_px)) if mark_p > 0 else True
                         if safe_tp1 and safe_tp2:
                             await self.exchange.load_markets()
                             a1 = float(self.exchange.exchange.amount_to_precision(own_symbol, cur_amt * 0.5))
                             a2 = float(self.exchange.exchange.amount_to_precision(own_symbol, cur_amt - a1))
-                            r1 = await self.exchange.place_conditional_order(own_symbol, 'TAKE_PROFIT_MARKET', trade.side, a1, tp1_px)
-                            r2 = await self.exchange.place_conditional_order(own_symbol, 'TAKE_PROFIT_MARKET', trade.side, a2, tp2_px)
-                            healed_any = bool(r1 or r2)
+                            if a1 > 0 and a2 > 0:
+                                r1 = await self.exchange.place_conditional_order(own_symbol, 'TAKE_PROFIT_MARKET', trade.side, a1, tp1_px)
+                                r2 = await self.exchange.place_conditional_order(own_symbol, 'TAKE_PROFIT_MARKET', trade.side, a2, tp2_px)
+                                healed_any = bool(r1 or r2)
+                            else:
+                                r1 = await self.exchange.place_conditional_order(own_symbol, 'TAKE_PROFIT_MARKET', trade.side, cur_amt, tp1_px)
+                                healed_any = bool(r1)
                     else:
                         safe_tp2 = ((trade.side == 'LONG' and mark_p < tp2_px) or (trade.side == 'SHORT' and mark_p > tp2_px)) if mark_p > 0 else True
                         if safe_tp2:
+                            await self.exchange.load_markets()
                             r2 = await self.exchange.place_conditional_order(own_symbol, 'TAKE_PROFIT_MARKET', trade.side, cur_amt, tp2_px)
                             healed_any = bool(r2)
                     if healed_any:
@@ -1166,10 +1193,12 @@ class TradingEngine:
                             continue
 
                 # Nếu vị thế ĐANG MỞ (đã khớp 1 phần) nhưng vẫn còn phần dư lệnh chờ LIMIT và giá đã chạm vùng SL/TP -> chỉ hủy phần LIMIT dư (giữ nguyên vị thế & SL/TP!)
-                if abs(position_amt) > 0 and is_entry_unfilled and trade.symbol in ("XRP/USDT", "SOL/USDT"):
-                    inv_code, inv_detail = await self._check_unfilled_limit_invalidated(trade, mark_p_live, entry_limit_orders=entry_limit_orders)
+                remaining_entry_limits = list(entry_limit_orders)
+                if abs(position_amt) > 0 and remaining_entry_limits and trade.symbol in ("XRP/USDT", "SOL/USDT"):
+                    inv_code, inv_detail = await self._check_unfilled_limit_invalidated(trade, mark_p_live, entry_limit_orders=remaining_entry_limits)
                     if inv_code in ("SL", "TP"):
-                        for lo in entry_limit_orders:
+                        still_open_limits = []
+                        for lo in remaining_entry_limits:
                             try:
                                 await self.exchange.exchange.fapiPrivateDeleteOrder({
                                     'symbol': symbol_raw,
@@ -1178,6 +1207,8 @@ class TradingEngine:
                                 self.log(f"[{trade.symbol}] 🚫 Đã hủy phần dư lệnh chờ LIMIT #{lo['orderId']} vì {inv_detail} (giữ nguyên vị thế & SL/TP).", "WARNING")
                             except Exception as e_cl:
                                 self.log(f"[{trade.symbol}] Cảnh báo hủy phần dư LIMIT: {e_cl}", "WARNING")
+                                still_open_limits.append(lo)
+                        remaining_entry_limits = still_open_limits
 
                 # Nếu đang có vị thế XRP/USDT mở: Quản lý SL 2 nấc (Nấc 1: +6.0% -> SL +0.20% Hoà vốn | Nấc 2: Chạm TP1 +17.5% -> SL +15.0% để gồng 50% còn lại lên TP2 +33.5%)
                 if abs(position_amt) > 0 and trade.symbol == "XRP/USDT":
@@ -1213,7 +1244,15 @@ class TradingEngine:
                                     max_fav_pct = (entry_p - lowest_p) / entry_p * 100.0 if lowest_p > 0 else 0.0
                                     cur_fav_pct = (entry_p - mark_p) / entry_p * 100.0 if mark_p > 0 else 0.0
 
-                                tp1_filled_by_size = (init_size > 0 and cur_open_amt <= init_size * 0.65)
+                                # Bug #9: tuyệt đối không nhầm khớp 1 phần LIMIT với chốt TP1!
+                                # Chỉ tính đã chốt TP1 theo size khi KHÔNG còn lệnh LIMIT treo VÀ đỉnh giá đã chạm sát TP1 (>= 16.5%)
+                                has_resting_entry_limit = len(remaining_entry_limits) > 0
+                                tp1_filled_by_size = (
+                                    (not has_resting_entry_limit)
+                                    and init_size > 0
+                                    and cur_open_amt <= init_size * 0.65
+                                    and max_fav_pct >= 16.5
+                                )
                                 target_sl_pct = None
                                 stage_label = None
 
@@ -1225,6 +1264,49 @@ class TradingEngine:
                                     stage_label = "STAGE1_BREAKEVEN"
 
                                 if target_sl_pct is not None:
+                                    # Bug #9: Nếu lệnh LIMIT mới khớp 1 phần và vẫn còn phần dư treo trên sàn,
+                                    # BẮT BUỘC hủy sạch phần dư LIMIT + xác nhận 0 lệnh LIMIT còn lại + đọc lại size thật
+                                    # TRƯỚC KHI thu nhỏ/dời SL (chặn 100% bẫy khớp ngược phần dư không SL!)
+                                    canceled_partial_limit = False
+                                    if remaining_entry_limits:
+                                        expected_entry_side = 'BUY' if trade.side == 'LONG' else 'SELL'
+                                        for lo in remaining_entry_limits:
+                                            try:
+                                                await self.exchange.exchange.fapiPrivateDeleteOrder({
+                                                    'symbol': symbol_raw,
+                                                    'orderId': lo['orderId'],
+                                                })
+                                                self.log(
+                                                    f"[XRP/USDT] 🚫 Đã hủy phần dư lệnh chờ LIMIT #{lo['orderId']} trước khi dời SL {stage_label} (chống khớp ngược không SL).",
+                                                    "WARNING",
+                                                )
+                                            except Exception as e_cl_be:
+                                                self.log(
+                                                    f"[XRP/USDT] Lưu ý khi hủy phần dư LIMIT #{lo['orderId']} trước dời SL: {e_cl_be}",
+                                                    "WARNING",
+                                                )
+                                        verify_ords = await self.exchange.get_symbol_open_orders("XRP/USDT")
+                                        still_entry_limits = [
+                                            o for o in verify_ords.get('standard', [])
+                                            if o.get('type') == 'LIMIT'
+                                            and o.get('side') == expected_entry_side
+                                            and o.get('positionSide', 'BOTH') in (position_side, 'BOTH')
+                                        ] if verify_ords.get('ok') else remaining_entry_limits
+                                        if not verify_ords.get('ok') or still_entry_limits:
+                                            self.log(
+                                                f"[XRP/USDT] ⚠️ Chưa xác nhận hủy sạch phần dư LIMIT -> tạm hoãn dời SL {stage_label} để giữ nguyên SL gốc full size (thử lại sau 30s).",
+                                                "WARNING",
+                                            )
+                                            continue
+                                        pos_after = await self.exchange.get_symbol_position("XRP/USDT", allow_reset=False)
+                                        if pos_after is None or float(pos_after.get('amount') or 0.0) <= 0:
+                                            self.log("[XRP/USDT] Vị thế đã đóng trong lúc hủy phần dư LIMIT -> bỏ qua đặt SL mới.")
+                                            continue
+                                        cur_open_amt = float(pos_after['amount'])
+                                        if float(pos_after.get('entry_price') or 0.0) > 0:
+                                            entry_p = float(pos_after['entry_price'])
+                                        canceled_partial_limit = True
+
                                     await self.exchange.load_markets()
                                     await self.exchange.ensure_hedge_mode_known()
 
@@ -1285,6 +1367,8 @@ class TradingEngine:
                                     # Bước 3: Cập nhật DB & báo Telegram
                                     old_sl = cur_sl
                                     trade.stop_loss = new_sl_price
+                                    if canceled_partial_limit and stage_label == "STAGE1_BREAKEVEN" and close_amt > 0:
+                                        trade.size = close_amt
                                     if stage_label == "STAGE2_TP1_LOCK":
                                         raw_tp2 = entry_p * (1.0 + 0.335) if trade.side == "LONG" else entry_p * (1.0 - 0.335)
                                         tp2_p = float(self.exchange.exchange.price_to_precision("XRP/USDT", raw_tp2))
