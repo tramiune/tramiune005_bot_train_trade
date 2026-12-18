@@ -41,6 +41,7 @@ class Settings(Base):
     
     id = Column(Integer, primary_key=True, index=True)
     risk_pct = Column(Float, default=30.0)
+    account2_risk_pct = Column(Float, nullable=True, default=None)
     leverage = Column(Integer, default=20)
     account2_enabled = Column(Boolean, default=True)
 

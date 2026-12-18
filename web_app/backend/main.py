@@ -6,7 +6,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from database import engine, Base, get_db
 from models import Trade, SystemLog, BotConfig, Settings, VirtualWallet
-from engine.trader import TradingEngine, ensure_webapp_schema_migrations
+from typing import Optional
+from engine.trader import TradingEngine, ensure_webapp_schema_migrations, get_account_risk_pct
 from contextlib import asynccontextmanager
 from fetch_more import fetch_lots_of_klines
 from kline_cache import prefetch_klines, KLINES_CACHE
@@ -56,7 +57,8 @@ app.add_middleware(
 
 from pydantic import BaseModel
 class SettingsUpdate(BaseModel):
-    risk_pct: float
+    risk_pct: Optional[float] = None
+    account2_risk_pct: Optional[float] = None
 
 @app.get("/api/settings")
 def get_settings(db: Session = Depends(get_db)):
@@ -65,20 +67,35 @@ def get_settings(db: Session = Depends(get_db)):
         settings = Settings(risk_pct=30.0)
         db.add(settings)
         db.commit()
-    return {"risk_pct": settings.risk_pct}
+    return {
+        "risk_pct": settings.risk_pct,
+        "account2_risk_pct": get_account_risk_pct(settings, 2, fallback=settings.risk_pct or 10.0),
+    }
 
 @app.post("/api/settings")
 def update_settings(data: SettingsUpdate, db: Session = Depends(get_db)):
-    if data.risk_pct < 0.5 or data.risk_pct > 25.0:
-        return {"status": "error", "message": "Risk/lệnh phải nằm trong khoảng an toàn 0.5% - 25.0%!"}
+    if data.risk_pct is not None and (data.risk_pct < 0.5 or data.risk_pct > 25.0):
+        return {"status": "error", "message": "Risk/lệnh Nick 1 phải nằm trong khoảng an toàn 0.5% - 25.0%!"}
+    if data.account2_risk_pct is not None and (data.account2_risk_pct < 0.5 or data.account2_risk_pct > 25.0):
+        return {"status": "error", "message": "Risk/lệnh Nick 2 phải nằm trong khoảng an toàn 0.5% - 25.0%!"}
     settings = db.query(Settings).first()
     if not settings:
-        settings = Settings(risk_pct=round(float(data.risk_pct), 2))
+        settings = Settings(
+            risk_pct=round(float(data.risk_pct), 2) if data.risk_pct is not None else 10.0,
+            account2_risk_pct=round(float(data.account2_risk_pct), 2) if data.account2_risk_pct is not None else None,
+        )
         db.add(settings)
     else:
-        settings.risk_pct = round(float(data.risk_pct), 2)
+        if data.risk_pct is not None:
+            settings.risk_pct = round(float(data.risk_pct), 2)
+        if data.account2_risk_pct is not None:
+            settings.account2_risk_pct = round(float(data.account2_risk_pct), 2)
     db.commit()
-    return {"status": "ok", "risk_pct": settings.risk_pct}
+    return {
+        "status": "ok",
+        "risk_pct": settings.risk_pct,
+        "account2_risk_pct": get_account_risk_pct(settings, 2, fallback=settings.risk_pct or 10.0),
+    }
 
 @app.get("/api/status")
 def get_status():
@@ -267,7 +284,7 @@ async def get_account2_status(db: Session = Depends(get_db)):
     configured = bool(mirror_trader.exchange.api_key and mirror_trader.exchange.secret_key)
     st = db.query(Settings).first()
     enabled = bool(getattr(st, "account2_enabled", True)) and configured if st else configured
-    risk_pct = float(st.risk_pct) if st and st.risk_pct is not None else 10.0
+    risk_pct = get_account_risk_pct(st, 2, fallback=10.0)
     wallet = get_or_create_wallet(bot_mode, db)
     alloc_pct = float(wallet.allocation_pct)
 

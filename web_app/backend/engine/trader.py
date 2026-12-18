@@ -32,6 +32,20 @@ def ensure_webapp_schema_migrations(db_engine):
         s_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(settings)")).fetchall()}
         if s_cols and "account2_enabled" not in s_cols:
             conn.execute(text("ALTER TABLE settings ADD COLUMN account2_enabled BOOLEAN DEFAULT 1"))
+        if s_cols and "account2_risk_pct" not in s_cols:
+            conn.execute(text("ALTER TABLE settings ADD COLUMN account2_risk_pct REAL"))
+
+
+def get_account_risk_pct(settings, account_id: int, fallback: float = 10.0) -> float:
+    """Return configured risk_pct for Nick 1 (settings.risk_pct) or Nick 2 (account2_risk_pct if set, else risk_pct)."""
+    if settings is not None:
+        if account_id == 2:
+            r2 = getattr(settings, "account2_risk_pct", None)
+            if r2 is not None and float(r2) > 0:
+                return float(r2)
+        if settings.risk_pct is not None:
+            return float(settings.risk_pct)
+    return float(fallback)
 
 
 class TradingEngine:
@@ -188,8 +202,12 @@ class TradingEngine:
         alloc_pct = v_wallet.allocation_pct if v_wallet else 50.0
         db.close()
 
-        if settings and settings.risk_pct is not None:
-            current_risk_pct = float(settings.risk_pct)
+        if settings is not None:
+            current_risk_pct = get_account_risk_pct(
+                settings,
+                self.account_id,
+                fallback=float(risk_pct) if risk_pct is not None else 10.0,
+            )
         elif risk_pct is not None:
             current_risk_pct = float(risk_pct)
         else:
