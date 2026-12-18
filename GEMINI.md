@@ -24,7 +24,7 @@ Tài liệu này được nạp tự động cho **mọi phiên chat** trong `/U
        - Chiến lược: **`LINK/USDT` 30m NW (`h=8, mult=3.0`) + `RSI(14) < 30 / > 70` + `Vol <= 2.4x` + Lọc Funding ngược đám đông** (`bot_link/backend/engine/strategy_link_30m.py`). Vào `MARKET`, `SL 2.0%` (`STOP_MARKET`), `TP 24.0%` (`TAKE_PROFIT` Conditional Limit `0.02%`, RR `1:12`).
     4. **`bot-squeeze` (PM2 `bot-squeeze`)**:
        - Thư mục trên VPS: `/root/bot_squeeze/backend` (Uvicorn port `8003`, Web UI Nginx cổng `:84` trên Tailscale, DB: `/root/bot_squeeze/backend/bot_squeeze.db`).
-       - Risk live (Gói B): **`3.0%/sóng`** chia đều các coin vào trong sóng, trần **`1.8%/coin`**, tối đa `6` sóng mở đồng thời, chừa quỹ đệm `20%` free margin cho 3 bot live.
+       - Risk live (Gói 2 bất đối xứng): **LONG `4.0%/sóng` (trần `2.4%/coin`) / SHORT `2.5%/sóng` (trần `1.5%/coin`)** chia đều các coin vào trong sóng, tối đa `6` sóng mở đồng thời, chừa quỹ đệm `20%` free margin cho 3 bot live.
        - Chiến lược: **12H Volatility Compression Squeeze Breakout (`C4_B2`, 27 coin)** (`bot_squeeze/backend/engine/strategy_squeeze_12h.py`). Quét 30 coin lúc `07:00` & `19:00` VN đo `RawDon30 Breadth >= 2`, lọc `BBW(20)_prev <= q15(100b)` + `Donchian(30)` + `Vol >= 1.5x` + `TakerFlow >= 52% / <= 48%`. **Tường lửa cứng cấm tuyệt đối `SOLUSDT`, `LINKUSDT`, `XRPUSDT`** (chỉ đánh `27` coin còn lại). Vào `MARKET`, `SL 1.5%` (`STOP_MARKET`, tự đóng khẩn nếu lỗi SL), `TP 22.5%` (`TAKE_PROFIT` Limit `0.02%`, RR `1:15`), Watchdog 20s tự vá SL/TP.
 
 ---

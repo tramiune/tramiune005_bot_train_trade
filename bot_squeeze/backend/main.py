@@ -17,9 +17,11 @@ load_dotenv()
 
 from database import Base, engine, get_db
 from engine.strategy_squeeze_12h import EXCLUDED_LIVE_COINS, SCAN_30_COINS, TRADABLE_27_COINS
+from engine.trader import ensure_squeeze_schema_migrations, get_effective_wave_risk
 from models import SqueezeLog, SqueezeSettings, SqueezeTrade, SqueezeWave
 
 Base.metadata.create_all(bind=engine)
+ensure_squeeze_schema_migrations(engine)
 
 from ws_loop import mirror_trader, squeeze_12h_loop, trader_instance
 
@@ -54,6 +56,8 @@ class SettingsUpdate(BaseModel):
     allocation_pct: Optional[float] = None
     wave_risk_pct: Optional[float] = None
     max_coin_risk_pct: Optional[float] = None
+    short_wave_risk_pct: Optional[float] = None
+    short_max_coin_risk_pct: Optional[float] = None
     sl_pct: Optional[float] = None
     tp_pct: Optional[float] = None
     min_breadth: Optional[int] = None
@@ -153,12 +157,17 @@ async def get_status(db: Session = Depends(get_db)):
             "tp_type": t.tp_type,
         }
 
+    long_w, long_c = get_effective_wave_risk(s, "LONG")
+    short_w, short_c = get_effective_wave_risk(s, "SHORT")
+
     return {
         "settings": {
             "execution_mode": s.execution_mode,
             "allocation_pct": s.allocation_pct,
-            "wave_risk_pct": s.wave_risk_pct,
-            "max_coin_risk_pct": s.max_coin_risk_pct,
+            "wave_risk_pct": long_w,
+            "max_coin_risk_pct": long_c,
+            "short_wave_risk_pct": short_w,
+            "short_max_coin_risk_pct": short_c,
             "sl_pct": s.sl_pct,
             "tp_pct": s.tp_pct,
             "min_breadth": s.min_breadth,
@@ -212,9 +221,13 @@ async def update_settings(payload: SettingsUpdate, db: Session = Depends(get_db)
     if payload.allocation_pct is not None:
         s.allocation_pct = max(5.0, min(100.0, float(payload.allocation_pct)))
     if payload.wave_risk_pct is not None:
-        s.wave_risk_pct = max(0.2, min(6.0, float(payload.wave_risk_pct)))
+        s.wave_risk_pct = round(max(0.2, min(6.0, float(payload.wave_risk_pct))), 2)
     if payload.max_coin_risk_pct is not None:
-        s.max_coin_risk_pct = max(0.1, min(3.0, float(payload.max_coin_risk_pct)))
+        s.max_coin_risk_pct = round(max(0.1, min(3.0, float(payload.max_coin_risk_pct))), 2)
+    if payload.short_wave_risk_pct is not None:
+        s.short_wave_risk_pct = round(max(0.2, min(6.0, float(payload.short_wave_risk_pct))), 2)
+    if payload.short_max_coin_risk_pct is not None:
+        s.short_max_coin_risk_pct = round(max(0.1, min(3.0, float(payload.short_max_coin_risk_pct))), 2)
     if payload.sl_pct is not None:
         s.sl_pct = max(0.5, min(5.0, float(payload.sl_pct)))
     if payload.tp_pct is not None:
@@ -230,9 +243,12 @@ async def update_settings(payload: SettingsUpdate, db: Session = Depends(get_db)
 
     s.updated_at = datetime.utcnow()
     db.commit()
+    eff_lw, eff_lc = get_effective_wave_risk(s, "LONG")
+    eff_sw, eff_sc = get_effective_wave_risk(s, "SHORT")
     trader_instance.log(
-        f"Cập nhật cài đặt: mode={s.execution_mode}, active={s.is_active}, wave_risk={s.wave_risk_pct}%, "
-        f"max_coin={s.max_coin_risk_pct}%, SL={s.sl_pct}%, TP={s.tp_pct}%, min_B={s.min_breadth}, acc2={s.account2_enabled}"
+        f"Cập nhật cài đặt: mode={s.execution_mode}, active={s.is_active}, "
+        f"LONG={eff_lw}% (cap {eff_lc}%), SHORT={eff_sw}% (cap {eff_sc}%), "
+        f"SL={s.sl_pct}%, TP={s.tp_pct}%, min_B={s.min_breadth}, acc2={s.account2_enabled}"
     )
     return {"ok": True}
 

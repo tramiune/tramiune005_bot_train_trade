@@ -48,10 +48,12 @@ TBR_LONG_MIN = 0.52
 TBR_SHORT_MAX = 0.48
 MIN_BREADTH_DEFAULT = 2
 
-SL_PCT_DEFAULT = 0.015       # 1.5%
-TP_PCT_DEFAULT = 0.225       # 22.5% (RR 1:15)
-WAVE_RISK_PCT_DEFAULT = 3.0  # Gói B: 3.0% / wave
-MAX_COIN_RISK_DEFAULT = 1.8  # Cap 1.8% / coin
+SL_PCT_DEFAULT = 0.015             # 1.5%
+TP_PCT_DEFAULT = 0.225             # 22.5% (RR 1:15)
+WAVE_RISK_PCT_DEFAULT = 4.0        # Gói 2 (LONG): 4.0% / wave
+MAX_COIN_RISK_DEFAULT = 2.4        # Gói 2 (LONG): Cap 2.4% / coin
+SHORT_WAVE_RISK_PCT_DEFAULT = 2.5  # Gói 2 (SHORT): 2.5% / wave
+SHORT_MAX_COIN_RISK_DEFAULT = 1.5  # Gói 2 (SHORT): Cap 1.5% / coin
 MAX_OPEN_WAVES_DEFAULT = 6
 
 MIN_CLOSED_BARS = 135        # Needs 20 (BBW) + 100 (quantile) + 1 (shift) = 121+ closed bars

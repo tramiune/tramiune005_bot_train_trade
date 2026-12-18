@@ -9,8 +9,10 @@ class SqueezeSettings(Base):
     id = Column(Integer, primary_key=True, index=True)
     execution_mode = Column(String, default="LIVE")        # "LIVE" or "PAPER"
     allocation_pct = Column(Float, default=100.0)          # % of total balance used as equity base
-    wave_risk_pct = Column(Float, default=3.0)             # Gói B: 3.0% total equity risked per 12H wave
-    max_coin_risk_pct = Column(Float, default=1.8)         # Cap 1.8% per single coin inside a wave
+    wave_risk_pct = Column(Float, default=4.0)             # Gói 2 (LONG): 4.0% total equity risked per 12H wave
+    max_coin_risk_pct = Column(Float, default=2.4)         # Gói 2 (LONG): Cap 2.4% per single coin inside a wave
+    short_wave_risk_pct = Column(Float, nullable=True, default=2.5)      # Gói 2 (SHORT): 2.5% per SHORT 12H wave
+    short_max_coin_risk_pct = Column(Float, nullable=True, default=1.5)  # Gói 2 (SHORT): Cap 1.5% per coin in SHORT wave
     sl_pct = Column(Float, default=1.5)                    # Hard SL = 1.5%
     tp_pct = Column(Float, default=22.5)                   # Hard TP = 22.5% (RR 1:15)
     min_breadth = Column(Integer, default=2)               # Raw Don30 breadth >= 2 across 30 coins

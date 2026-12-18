@@ -9,6 +9,7 @@ import html
 import time
 from typing import Dict, List, Optional, Tuple
 import pandas as pd
+from sqlalchemy import text
 
 from database import Base, SessionLocal, engine
 from engine.exchange import SqueezeBinanceFutures
@@ -20,6 +21,8 @@ from engine.strategy_squeeze_12h import (
     MAX_OPEN_WAVES_DEFAULT,
     MIN_BREADTH_DEFAULT,
     SCAN_30_COINS,
+    SHORT_MAX_COIN_RISK_DEFAULT,
+    SHORT_WAVE_RISK_PCT_DEFAULT,
     SL_PCT_DEFAULT,
     TP_PCT_DEFAULT,
     TRADABLE_27_COINS,
@@ -36,6 +39,34 @@ HARD_MAX_WAVE_RISK_PCT = 6.0
 HARD_MAX_COIN_RISK_PCT = 3.0
 MARGIN_RESERVE_PCT = 0.20   # Keep >=20% total balance untouched as buffer for SOL/LINK/XRP live bots
 PREFERRED_LEVERAGE = 15     # Efficient margin usage; clamped strictly to live Binance bracket max_lev
+
+
+def ensure_squeeze_schema_migrations(db_engine):
+    """Idempotent SQLite migration adding asymmetric SHORT risk columns without touching existing rows."""
+    with db_engine.begin() as conn:
+        cols = {row[1] for row in conn.execute(text("PRAGMA table_info(squeeze_settings)")).fetchall()}
+        if cols:
+            if "short_wave_risk_pct" not in cols:
+                conn.execute(text("ALTER TABLE squeeze_settings ADD COLUMN short_wave_risk_pct FLOAT"))
+            if "short_max_coin_risk_pct" not in cols:
+                conn.execute(text("ALTER TABLE squeeze_settings ADD COLUMN short_max_coin_risk_pct FLOAT"))
+
+
+def get_effective_wave_risk(settings: SqueezeSettings, side: str) -> Tuple[float, float]:
+    """Resolve effective (wave_risk_pct, max_coin_risk_pct) for LONG or SHORT with full backward compatibility."""
+    long_w = max(0.2, min(HARD_MAX_WAVE_RISK_PCT, float(getattr(settings, "wave_risk_pct", None) or WAVE_RISK_PCT_DEFAULT)))
+    long_c = max(0.1, min(HARD_MAX_COIN_RISK_PCT, float(getattr(settings, "max_coin_risk_pct", None) or MAX_COIN_RISK_DEFAULT)))
+    if str(side or "").upper() == "SHORT":
+        sw = getattr(settings, "short_wave_risk_pct", None)
+        sc = getattr(settings, "short_max_coin_risk_pct", None)
+        if sw is not None and float(sw) > 0:
+            short_w = max(0.2, min(HARD_MAX_WAVE_RISK_PCT, float(sw)))
+            if sc is not None and float(sc) > 0:
+                short_c = max(0.1, min(HARD_MAX_COIN_RISK_PCT, float(sc)))
+            else:
+                short_c = max(0.1, min(HARD_MAX_COIN_RISK_PCT, round(short_w * 0.6, 2)))
+            return short_w, short_c
+    return long_w, long_c
 
 
 def _utc_now_naive() -> datetime:
@@ -116,6 +147,7 @@ class SqueezeTradingEngine:
         if self.account_id != 1:
             return
         Base.metadata.create_all(bind=engine)
+        ensure_squeeze_schema_migrations(engine)
         db = SessionLocal()
         try:
             s = db.query(SqueezeSettings).first()
@@ -125,6 +157,8 @@ class SqueezeTradingEngine:
                     allocation_pct=100.0,
                     wave_risk_pct=WAVE_RISK_PCT_DEFAULT,
                     max_coin_risk_pct=MAX_COIN_RISK_DEFAULT,
+                    short_wave_risk_pct=SHORT_WAVE_RISK_PCT_DEFAULT,
+                    short_max_coin_risk_pct=SHORT_MAX_COIN_RISK_DEFAULT,
                     sl_pct=SL_PCT_DEFAULT * 100.0,
                     tp_pct=TP_PCT_DEFAULT * 100.0,
                     min_breadth=MIN_BREADTH_DEFAULT,
@@ -363,8 +397,7 @@ class SqueezeTradingEngine:
         async with self._exec_lock:
             side = wave["side"]
             mode = (settings.execution_mode or "LIVE").upper()
-            wave_risk_pct = max(0.2, min(HARD_MAX_WAVE_RISK_PCT, float(settings.wave_risk_pct or WAVE_RISK_PCT_DEFAULT)))
-            max_coin_risk = max(0.1, min(HARD_MAX_COIN_RISK_PCT, float(settings.max_coin_risk_pct or MAX_COIN_RISK_DEFAULT)))
+            wave_risk_pct, max_coin_risk = get_effective_wave_risk(settings, side)
             sl_pct = max(0.005, min(0.05, float(settings.sl_pct or 1.5) / 100.0))
             tp_pct = max(0.05, min(0.60, float(settings.tp_pct or 22.5) / 100.0))
             alloc_pct = max(5.0, min(100.0, float(settings.allocation_pct or 100.0)))
