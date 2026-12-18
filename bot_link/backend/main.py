@@ -27,7 +27,7 @@ from engine.strategy_link_30m import (
     TIMEFRAME,
     compute_indicators,
 )
-from engine.trader import ensure_link_schema_migrations, get_or_create_settings
+from engine.trader import ensure_link_schema_migrations, get_effective_risk_pct, get_or_create_settings
 from models import LinkLog, LinkSettings, LinkTrade
 from ws_loop import link_30m_loop, mirror_trader, trader_instance
 
@@ -80,6 +80,7 @@ class SettingsUpdate(BaseModel):
     fixed_capital_usd: Optional[float] = None
     allocation_pct: Optional[float] = None
     risk_pct: Optional[float] = None
+    short_risk_pct: Optional[float] = None
     use_funding_filter: Optional[bool] = None
 
 
@@ -111,9 +112,14 @@ async def get_status(db: Session = Depends(get_db)):
     else:
         effective_capital = float(s.fixed_capital_usd)
 
-    risk_usd = round(effective_capital * (float(s.risk_pct) / 100.0), 2)
+    long_risk_pct = get_effective_risk_pct(s, "LONG")
+    short_risk_pct = get_effective_risk_pct(s, "SHORT")
+    risk_usd = round(effective_capital * (long_risk_pct / 100.0), 2)
     notional_usd = round(risk_usd / (float(s.sl_pct) / 100.0), 2)
     real_lev = round(notional_usd / max(1.0, effective_capital), 2)
+    short_risk_usd = round(effective_capital * (short_risk_pct / 100.0), 2)
+    short_notional_usd = round(short_risk_usd / (float(s.sl_pct) / 100.0), 2)
+    short_real_lev = round(short_notional_usd / max(1.0, effective_capital), 2)
 
     open_tr = db.query(LinkTrade).filter(
         LinkTrade.account_id == 1,
@@ -166,7 +172,8 @@ async def get_status(db: Session = Depends(get_db)):
             "fixed_capital_usd": s.fixed_capital_usd,
             "paper_balance_usd": s.paper_balance_usd,
             "allocation_pct": s.allocation_pct,
-            "risk_pct": s.risk_pct,
+            "risk_pct": long_risk_pct,
+            "short_risk_pct": short_risk_pct,
             "use_funding_filter": s.use_funding_filter,
             "sl_pct": s.sl_pct,
             "tp_pct": s.tp_pct,
@@ -178,6 +185,9 @@ async def get_status(db: Session = Depends(get_db)):
             "risk_per_trade_usd": risk_usd,
             "notional_per_trade_usd": notional_usd,
             "effective_leverage": real_lev,
+            "short_risk_per_trade_usd": short_risk_usd,
+            "short_notional_per_trade_usd": short_notional_usd,
+            "short_effective_leverage": short_real_lev,
         },
         "indicators": trader_instance.last_signal_details,
         "open_trade": open_dict,
@@ -223,13 +233,17 @@ async def update_settings(data: SettingsUpdate, db: Session = Depends(get_db)):
         s.allocation_pct = round(float(data.allocation_pct), 1)
     if data.risk_pct is not None and 0.5 <= data.risk_pct <= 30.0:
         s.risk_pct = round(float(data.risk_pct), 2)
+    if data.short_risk_pct is not None and 0.5 <= data.short_risk_pct <= 30.0:
+        s.short_risk_pct = round(float(data.short_risk_pct), 2)
     if data.use_funding_filter is not None:
         s.use_funding_filter = bool(data.use_funding_filter)
     s.updated_at = datetime.now(timezone.utc)
     db.commit()
+    eff_l = get_effective_risk_pct(s, "LONG")
+    eff_s = get_effective_risk_pct(s, "SHORT")
     trader_instance.log(
         f"Cập nhật cài đặt: Mode={s.execution_mode} | Capital={s.capital_mode} "
-        f"(Fixed=${s.fixed_capital_usd}, Alloc={s.allocation_pct}%) | Risk={s.risk_pct}% | FundingFilter={s.use_funding_filter}"
+        f"(Fixed=${s.fixed_capital_usd}, Alloc={s.allocation_pct}%) | Risk=L {eff_l}% / S {eff_s}% | FundingFilter={s.use_funding_filter}"
     )
     try:
         await trader_instance.refresh_live_indicators()
@@ -358,8 +372,12 @@ async def get_account2_status(db: Session = Depends(get_db)):
             pass
 
     eff_cap = round(total_bal * (float(s.allocation_pct) / 100.0), 2) if s.capital_mode == "ALLOC_PCT" else float(s.fixed_capital_usd)
-    risk_usd = round(eff_cap * (float(s.risk_pct) / 100.0), 2)
+    l_rp = get_effective_risk_pct(s, "LONG")
+    s_rp = get_effective_risk_pct(s, "SHORT")
+    risk_usd = round(eff_cap * (l_rp / 100.0), 2)
     notional_usd = round(risk_usd / max(0.005, float(s.sl_pct) / 100.0), 2)
+    short_risk_usd = round(eff_cap * (s_rp / 100.0), 2)
+    short_notional_usd = round(short_risk_usd / max(0.005, float(s.sl_pct) / 100.0), 2)
 
     open_tr = db.query(LinkTrade).filter(
         LinkTrade.account_id == 2,
@@ -399,10 +417,13 @@ async def get_account2_status(db: Session = Depends(get_db)):
         "total_balance": round(total_bal, 2),
         "free_balance": round(free_bal, 2),
         "effective_capital": eff_cap,
-        "risk_pct": float(s.risk_pct),
+        "risk_pct": l_rp,
+        "short_risk_pct": s_rp,
         "allocation_pct": float(s.allocation_pct),
         "risk_usd": risk_usd,
         "notional_usd": notional_usd,
+        "short_risk_usd": short_risk_usd,
+        "short_notional_usd": short_notional_usd,
         "min_notional_usd": 20.5,
         "open_trade": open_dict,
         "live_position": live_pos,

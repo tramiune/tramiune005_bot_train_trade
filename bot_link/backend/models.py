@@ -44,7 +44,8 @@ class LinkSettings(Base):
     fixed_capital_usd = Column(Float, default=1300.0)  # ~33tr VND (1/3 của 100tr)
     paper_balance_usd = Column(Float, default=1300.0)
     allocation_pct = Column(Float, default=33.0)
-    risk_pct = Column(Float, default=12.0)  # % rủi ro trên phần vốn của riêng bot LINK
+    risk_pct = Column(Float, default=3.0)  # % rủi ro chiều LONG (và mặc định nếu short_risk_pct=None)
+    short_risk_pct = Column(Float, nullable=True, default=1.5)  # % rủi ro chiều SHORT (Kelly bất đối xứng)
     # Công tắc bật/tắt lọc Funding Crowding (L <= +0.0105%, S >= +0.0095%)
     use_funding_filter = Column(Boolean, default=True)
     sl_pct = Column(Float, default=2.0)

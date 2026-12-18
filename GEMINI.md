@@ -20,7 +20,7 @@ Tài liệu này được nạp tự động cho **mọi phiên chat** trong `/U
        - Chiến lược: **`SOL/USDT` 4H Supertrend (`ATR 17, Factor 4.4`)** (`web_app/backend/engine/strategies/sol_supertrend.py`). Đánh đảo chiều liên tục (`LONG` $\leftrightarrow$ `SHORT`) ngay khi đóng nến `4H` (`LIMIT @ close`), treo SL phòng hộ sập VPS `+15%` ngoài đường Supertrend.
     3. **`bot-link` (PM2 `bot-link`)**:
        - Thư mục trên VPS: `/root/bot_link/backend` (Uvicorn port `8002`, Web UI Nginx cổng `:83`, DB: `/root/bot_link/backend/bot_link.db`).
-       - Risk live (Gói B): Ví `100%` × `risk_pct 2.5%` (`1R = 2.5%` tổng TK).
+       - Risk live (Gói B): Ví `100%` × **`LONG 3.0% / SHORT 1.5%`** (Kelly bất đối xứng: `1R LONG = 3.0%`, `1R SHORT = 1.5%` tổng TK).
        - Chiến lược: **`LINK/USDT` 30m NW (`h=8, mult=3.0`) + `RSI(14) < 30 / > 70` + `Vol <= 2.4x` + Lọc Funding ngược đám đông** (`bot_link/backend/engine/strategy_link_30m.py`). Vào `MARKET`, `SL 2.0%` (`STOP_MARKET`), `TP 24.0%` (`TAKE_PROFIT` Conditional Limit `0.02%`, RR `1:12`).
     4. **`bot-squeeze` (PM2 `bot-squeeze`)**:
        - Thư mục trên VPS: `/root/bot_squeeze/backend` (Uvicorn port `8003`, Web UI Nginx cổng `:84` trên Tailscale, DB: `/root/bot_squeeze/backend/bot_squeeze.db`).

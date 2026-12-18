@@ -40,6 +40,18 @@ def ensure_link_schema_migrations(db_engine):
         s_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(link_settings)")).fetchall()}
         if s_cols and "account2_enabled" not in s_cols:
             conn.execute(text("ALTER TABLE link_settings ADD COLUMN account2_enabled BOOLEAN DEFAULT 1"))
+        if s_cols and "short_risk_pct" not in s_cols:
+            conn.execute(text("ALTER TABLE link_settings ADD COLUMN short_risk_pct REAL"))
+
+
+def get_effective_risk_pct(settings: LinkSettings, side: Optional[str] = None) -> float:
+    """Return configured risk % for LONG (risk_pct) or SHORT (short_risk_pct if set, else risk_pct)."""
+    base = float(settings.risk_pct)
+    if side and str(side).upper() == "SHORT":
+        sr = getattr(settings, "short_risk_pct", None)
+        if sr is not None and float(sr) > 0:
+            return float(sr)
+    return base
 
 
 def get_or_create_settings(db) -> LinkSettings:
@@ -51,7 +63,8 @@ def get_or_create_settings(db) -> LinkSettings:
             fixed_capital_usd=1500.0,
             paper_balance_usd=1500.0,
             allocation_pct=100.0,
-            risk_pct=2.5,
+            risk_pct=3.0,
+            short_risk_pct=1.5,
             use_funding_filter=True,
             sl_pct=2.0,
             tp_pct=24.0,
@@ -96,14 +109,18 @@ class LinkTradingEngine:
             if self.account_id == 2:
                 self.is_running = bool(getattr(s, "account2_enabled", True)) and self.exchange.has_credentials
                 if self.is_running:
-                    self.log(f"Sẵn sàng Mirror {self.account_label} (Risk={s.risk_pct}%, Alloc={s.allocation_pct}%).")
+                    l_r = get_effective_risk_pct(s, "LONG")
+                    s_r = get_effective_risk_pct(s, "SHORT")
+                    self.log(f"Sẵn sàng Mirror {self.account_label} (Risk=L {l_r}% / S {s_r}%, Alloc={s.allocation_pct}%).")
                 return
             if s.execution_mode == "LIVE" and not self.exchange.has_credentials:
                 self.is_running = False
                 return
             self.is_running = bool(getattr(s, "is_active", False))
             if self.is_running:
-                self.log(f"Tự động khôi phục trạng thái RUNNING (Mode={s.execution_mode} | Alloc={s.allocation_pct}% | Risk={s.risk_pct}%).")
+                l_r = get_effective_risk_pct(s, "LONG")
+                s_r = get_effective_risk_pct(s, "SHORT")
+                self.log(f"Tự động khôi phục trạng thái RUNNING (Mode={s.execution_mode} | Alloc={s.allocation_pct}% | Risk=L {l_r}% / S {s_r}%).")
         finally:
             db.close()
 
@@ -144,10 +161,15 @@ class LinkTradingEngine:
                 db.close()
         self.log("ĐÃ TẠM DỪNG BOT LINK 30m (Không mở thêm lệnh mới; vị thế đang mở vẫn được theo dõi).")
 
-    async def compute_position_plan(self, entry_price: float, settings: LinkSettings) -> Tuple[float, float, float, int, float]:
+    async def compute_position_plan(
+        self,
+        entry_price: float,
+        settings: LinkSettings,
+        side: Optional[str] = None,
+    ) -> Tuple[float, float, float, int, float]:
         """Return (base_capital_usd, risk_usd, notional_usd, leverage, link_qty)."""
         sl_frac = max(0.005, float(settings.sl_pct) / 100.0)
-        risk_frac = max(0.001, float(settings.risk_pct) / 100.0)
+        risk_frac = max(0.001, get_effective_risk_pct(settings, side) / 100.0)
 
         if settings.execution_mode == "PAPER":
             base_capital = max(10.0, float(settings.paper_balance_usd))
@@ -313,7 +335,7 @@ class LinkTradingEngine:
             try:
                 s_plan = get_or_create_settings(db)
                 try:
-                    plan = await self.compute_position_plan(entry_ref, s_plan)
+                    plan = await self.compute_position_plan(entry_ref, s_plan, side=sig)
                 except Exception as e_plan:
                     self.log(f"Lag mạng khi tính size lệnh LINK ({e_plan}) -> sẽ tự thử lại sau 1.5s, không bỏ sót tín hiệu {sig}!", "WARNING")
                     await self.exchange.reset_session()
@@ -436,10 +458,11 @@ class LinkTradingEngine:
         exec_mode = s.execution_mode
         sl_pct = float(s.sl_pct) / 100.0
         tp_pct = float(s.tp_pct) / 100.0
+        applied_risk_pct = get_effective_risk_pct(s, side)
         if precomputed_plan is not None:
             base_cap, risk_usd, notional_usd, leverage, qty = precomputed_plan
         else:
-            base_cap, risk_usd, notional_usd, leverage, qty = await self.compute_position_plan(entry_ref_price, s)
+            base_cap, risk_usd, notional_usd, leverage, qty = await self.compute_position_plan(entry_ref_price, s, side=side)
         db.close()
 
         now_utc = datetime.now(timezone.utc)
@@ -563,7 +586,7 @@ class LinkTradingEngine:
             f"<b>Entry ({entry_type_lbl}):</b> {fill_price:.4f}\n"
             f"<b>SL (STOP_MARKET):</b> {sl_price:.4f} (-{sl_pct*100:.1f}%)\n"
             f"<b>TP ({tp_type_lbl}):</b> {tp_price:.4f} (+{tp_pct*100:.0f}%)\n"
-            f"<b>Notional:</b> ${real_notional:,.1f} ({leverage}x) | <b>Risk:</b> ${risk_usd:.2f}{tp_note}"
+            f"<b>Notional:</b> ${real_notional:,.1f} ({leverage}x) | <b>Risk:</b> ${risk_usd:.2f} ({applied_risk_pct:.2f}%){tp_note}"
         )
         return {"status": "ok", "mode": "LIVE", "trade_id": tid, "message": f"Đã {'khớp' if entry_type_lbl == 'MARKET' else 'đặt'} lệnh LIVE {side} ({entry_type_lbl}) @ {fill_price:.4f}"}
 
